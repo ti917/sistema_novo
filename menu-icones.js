@@ -48,6 +48,22 @@
     var docLinhas = S(DOC + D('a-draw', 'M9 13h6') + D('a-draw d2', 'M9 16h6') + D('a-draw d3', 'M9 19h3'));
     var carrinho = S('<g class="g a-cart"><path d="M3 4h2.2l2.1 10h9.4l2-7.5H6.2"/><circle cx="9" cy="18.5" r="1.4"/><circle cx="16" cy="18.5" r="1.4"/></g>');
 
+    /* ---- ícones extras (Financeiro / Comercial) ---- */
+    var banco = S('<path class="g a-roof" d="M3 9.5L12 4l9 5.5z"/><path d="M5.5 12v5.5M10 12v5.5M14 12v5.5M18.5 12v5.5M3.5 20h17"/>');
+    var cartao = S('<rect x="3" y="5.5" width="18" height="13" rx="2"/><path class="a-stripe" d="M3 10h18" stroke-width="2.4"/><path d="M6.5 15h4"/>');
+    var bandeja = S('<path d="M3.5 13.5l2.2-7A1.5 1.5 0 0 1 7.100 5.500h9.800a1.5 1.5 0 0 1 1.400 1l2.200 7"/><path d="M3.500 13.500v4a1.500 1.500 0 0 0 1.500 1.500h14a1.500 1.500 0 0 0 1.500-1.500v-4h-5l-1 2h-5l-1-2z"/><g class="g a-drop"><path d="M12 3.500v5M9.800 6.500l2.200 2.200 2.200-2.200"/></g>');
+    var pacote = S('<path d="M4 8.500l8 3.500 8-3.500"/><path d="M4 8.500v8l8 3.500 8-3.500v-8"/><path d="M12 12v8"/><g class="g a-boxtop"><path d="M4 8.500L12 5l8 3.500"/></g>');
+    var etiqueta = S('<g class="g a-tag" style="transform-origin:5px 5px"><path d="M3.500 4.500v6.200a1.500 1.500 0 0 0 .44 1.060l8.300 8.300a1.500 1.500 0 0 0 2.120 0l5.900-5.900a1.500 1.500 0 0 0 0-2.120l-8.300-8.300A1.500 1.500 0 0 0 10.700 3H5A1.500 1.500 0 0 0 3.500 4.500z"/><circle cx="8" cy="8" r="1.200"/></g>');
+    var caminhao = S('<g class="g a-truck"><path d="M2.500 6.500h10.500v10.500H2.500zM13 10h4.200l3.300 3.300V17H13"/><circle cx="7" cy="18" r="1.800"/><circle cx="17" cy="18" r="1.800"/></g>');
+    var infinito = S('<path pathLength="1" stroke-dasharray="1" class="a-draw" d="M12 12c-2-3-3.500-4-5.500-4a4 4 0 0 0 0 8c2 0 3.500-1 5.500-4s3.500-4 5.500-4a4 4 0 0 1 0 8c-2 0-3.500-1-5.500-4z"/>');
+    var balanca = S('<path d="M12 4v16M8 20h8"/><g class="g a-tilt" style="transform-origin:12px 6px"><path d="M4.500 7h15"/><path d="M4.500 7l-2.500 6a3 3 0 0 0 5 0zM19.500 7l-2.500 6a3 3 0 0 0 5 0z"/></g>');
+    var chave = S('<g class="g a-wrench"><path d="M14.500 4a4.500 4.500 0 0 0-4.200 6.100L3.800 16.600a1.900 1.900 0 0 0 2.700 2.700l6.500-6.500A4.500 4.500 0 0 0 19 8.500l-2.600 2.600-2.400-.5-.5-2.400L16 5.600A4.500 4.500 0 0 0 14.500 4z"/></g>');
+    var engrenagem = S('<g class="a-cog" style="transform-origin:12px 12px"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.500M12 18.500V21M3 12h2.500M18.500 12H21M5.600 5.600l1.800 1.800M16.600 16.600l1.800 1.800M5.600 18.400l1.800-1.800M16.600 7.400l1.800-1.800"/></g>');
+    var pessoaEngr = S('<circle cx="9" cy="8" r="3.500"/><path d="M3.500 19.500a5.500 5.500 0 0 1 8-4.900"/><g class="a-cog" style="transform-origin:17px 16.500px"><circle cx="17" cy="16.500" r="1.800"/><path d="M17 12.500v1.200M17 19.300v1.200M13 16.500h1.200M19.800 16.500H21M14.200 13.700l.9.9M18.900 18.400l.9.9M14.200 19.300l.9-.9M18.900 14.600l.9-.9"/></g>');
+    var livro = S('<path d="M6 3.500h11a1.500 1.500 0 0 1 1.500 1.500v14a1.500 1.500 0 0 1-1.500 1.500H6z"/><path d="M6 3.500v17M4 7.500h2M4 12h2M4 16.500h2"/><g class="g a-bob"><circle cx="12.500" cy="10" r="2"/><path d="M9.500 16a3 3 0 0 1 6 0"/></g>');
+    var contrato = S(DOC + D('a-draw', 'M9 17c1-2 1.800-2 2.300-1s1.200 1 2.200-.5'));
+    var checklist = S('<path d="M4 6.500l1.600 1.600L8.500 5M4 12.500l1.600 1.600 2.900-3.100M4 18.500l1.600 1.600 2.900-3.100" class="a-draw" pathLength="1" stroke-dasharray="1"/>' + D('a-draw d2', 'M12 7h8') + D('a-draw d3', 'M12 13h8') + D('a-draw d3', 'M12 19h8'));
+
     var ICONES = {
         'tela-inicio': casa, 'tela-escala': escala, 'tela-downloads': baixar, 'tela-escala-prevista': calCheck,
         'tela-bi': pizza, 'tela-solicitacoes': sino, 'tela-agenda': calMais, 'tela-admissoes': pasta,
@@ -63,6 +79,20 @@
         'tela-tutorial': capelo, 'tela-tutorial-admin': lousa, 'tela-meus-historicos': historico,
         'tela-experiencia': estrela, 'tela-desempenho': tendencia, 'tela-enviar-documentos': docSobe,
         'tela-relatorio-atividades': docLinhas, 'tela-compras-pedido': carrinho
+    };
+
+    /* Financeiro: por data-target (itens) e g:<data-grupo> (títulos de grupo). Comercial: por id. */
+    var ICONES_SIDEBAR = {
+        'tela-dashboard-fin': pizza, 'tela-centro-custos': banco, 'tela-notas-receber': holerite,
+        'tela-notas-fiscais': docLinhas, 'tela-almoxarifado': caixas, 'tela-compras': carrinho,
+        'tela-conciliacao-bancaria': troca, 'tela-cartoes-corporativos': cartao,
+        'tela-solicitacoes-comprovantes': bandeja, 'tela-insumos': pacote, 'tela-categorias': etiqueta,
+        'tela-fornecedores': caminhao, 'tela-contas-fixas': infinito, 'tela-rescisoes': maoMoeda,
+        'tela-ferias-fin': aviao, 'tela-dre': balanca, 'tela-relatorios-atividades': docLinhas,
+        'tela-auditoria': olho, 'tela-ordens-servico': chave, 'tela-config-usuarios-financeiro': pessoaEngr,
+        'tela-licitacoes': martelo,
+        'g:lanc': holerite, 'g:cad': livro, 'g:pess': pessoas, 'g:rel': tendencia, 'g:op': engrenagem,
+        'propostas': contrato, 'em-breve': calMais, 'crm': pessoas, 'tarefas': checklist, 'orcamentos-site': holerite
     };
 
     var css = [
@@ -144,48 +174,91 @@
         '.nav-btn:hover .a-up{animation:mi-up .6s ease}',
         '.nav-btn:hover .a-cart{animation:mi-roll .6s ease}',
         '.nav-btn:hover .a-slice{animation:mi-slice .6s ease}',
+        '@keyframes mi-stripe{0%{transform:translateX(-6px);opacity:0}100%{transform:translateX(0);opacity:1}}',
+        '@keyframes mi-tilt{0%,100%{transform:rotate(0)}30%{transform:rotate(-9deg)}70%{transform:rotate(9deg)}}',
+        '@keyframes mi-wrench{0%,100%{transform:rotate(0)}40%{transform:rotate(-22deg)}70%{transform:rotate(10deg)}}',
+        '@keyframes mi-cog{to{transform:rotate(180deg)}}',
+        '@keyframes mi-tag{0%,100%{transform:rotate(0)}35%{transform:rotate(-14deg)}70%{transform:rotate(7deg)}}',
+        '@keyframes mi-truck{0%{transform:translateX(0)}45%{transform:translateX(9px);opacity:0}46%{transform:translateX(-9px);opacity:0}100%{transform:translateX(0);opacity:1}}',
+        '.nav-btn:hover .a-stripe{animation:mi-stripe .5s ease}',
+        '.nav-btn:hover .a-tilt{animation:mi-tilt .7s ease}',
+        '.nav-btn:hover .a-wrench{animation:mi-wrench .6s ease}',
+        '.nav-btn:hover .a-cog{animation:mi-cog .8s ease}',
+        '.nav-btn:hover .a-tag{animation:mi-tag .6s ease}',
+        '.nav-btn:hover .a-truck{animation:mi-truck .8s ease}',
         '@media (prefers-reduced-motion:reduce){.ic3 *{animation:none!important}}'
     ].join('\n');
 
-    function injetarCss() {
+    function injetarCss(modoSidebar) {
         if (document.getElementById('menu-icones-css')) return;
+        var texto = css;
+        if (modoSidebar) {
+            // Financeiro/Comercial: mesmas regras, valendo para .sidebar-item e títulos de grupo
+            var linhas = css.split('\n'), extra = [];
+            for (var i = 0; i < linhas.length; i++) {
+                var l = linhas[i];
+                if (l.indexOf('.nav-btn') === -1) continue;
+                extra.push(l.replace(/\.nav-btn/g, '.sidebar-item'));
+                extra.push(l.replace(/\.nav-btn/g, '.menu-grupo-titulo'));
+            }
+            extra.push('.sidebar i.ic3{min-width:32px;width:32px;height:25px}');
+            texto = css + '\n' + extra.join('\n');
+        }
         var st = document.createElement('style');
         st.id = 'menu-icones-css';
-        st.textContent = css;
+        st.textContent = texto;
         document.head.appendChild(st);
+    }
+
+    function trocarUm(btn, chave, mapa) {
+        if (btn.getAttribute('data-mi')) return;
+        var svg = mapa[chave];
+        if (!svg) return;
+        var antigo = null;
+        for (var c = 0; c < btn.children.length; c++) { if (btn.children[c].tagName === 'I') { antigo = btn.children[c]; break; } }
+        if (!antigo) return;
+        var novo = document.createElement('i');
+        novo.className = 'ic3';
+        novo.setAttribute('aria-hidden', 'true');
+        novo.innerHTML = svg;
+        btn.replaceChild(novo, antigo);
+        btn.setAttribute('data-mi', '1');
     }
 
     function trocarIcones(menu) {
         var botoes = menu.querySelectorAll('.nav-btn[data-target]');
-        for (var k = 0; k < botoes.length; k++) {
-            var btn = botoes[k];
-            if (btn.getAttribute('data-mi')) continue;
-            var svg = ICONES[btn.getAttribute('data-target')];
-            if (!svg) continue;
-            var antigo = null;
-            for (var c = 0; c < btn.children.length; c++) { if (btn.children[c].tagName === 'I') { antigo = btn.children[c]; break; } }
-            if (!antigo) continue;
-            var novo = document.createElement('i');
-            novo.className = 'ic3';
-            novo.setAttribute('aria-hidden', 'true');
-            novo.innerHTML = svg;
-            btn.replaceChild(novo, antigo);
-            btn.setAttribute('data-mi', '1');
+        for (var k = 0; k < botoes.length; k++) trocarUm(botoes[k], botoes[k].getAttribute('data-target'), ICONES);
+    }
+
+    function trocarIconesSidebar(menu) {
+        var itens = menu.querySelectorAll('.sidebar-item');
+        for (var k = 0; k < itens.length; k++) {
+            var b = itens[k];
+            trocarUm(b, b.getAttribute('data-target') || b.id, ICONES_SIDEBAR);
+        }
+        var grupos = menu.querySelectorAll('.menu-grupo[data-grupo] > .menu-grupo-titulo');
+        for (var g = 0; g < grupos.length; g++) {
+            trocarUm(grupos[g], 'g:' + grupos[g].parentNode.getAttribute('data-grupo'), ICONES_SIDEBAR);
         }
     }
 
     function iniciar() {
         var menu = document.getElementById('menu-navegacao');
+        var trocar = trocarIcones, sidebar = false;
+        if (!menu) {
+            menu = document.querySelector('.sidebar');
+            trocar = trocarIconesSidebar; sidebar = true;
+        }
         if (!menu) return;
-        injetarCss();
-        try { trocarIcones(menu); } catch (e) { /* se algo falhar, ficam os ícones antigos */ }
+        injetarCss(sidebar);
+        try { trocar(menu); } catch (e) { /* se algo falhar, ficam os ícones antigos */ }
         var agendado = false;
         new MutationObserver(function () {
             if (agendado) return;
             agendado = true;
             requestAnimationFrame(function () {
                 agendado = false;
-                try { trocarIcones(menu); } catch (e) { }
+                try { trocar(menu); } catch (e) { }
             });
         }).observe(menu, { childList: true, subtree: true });
     }
