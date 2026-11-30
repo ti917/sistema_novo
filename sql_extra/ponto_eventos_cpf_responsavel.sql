@@ -45,7 +45,10 @@ begin
     if auth.uid() is not null then
       select to_jsonb(p) into v_resp from public.perfis p where p.id = auth.uid();
       if v_resp is not null then
-        v_alvo := nullif(v_resp->>'colaborador_vinculado_id','')::uuid;
+        v_alvo := nullif(coalesce(
+          case when jsonb_typeof(v_resp->'permissoes') = 'object' then v_resp->'permissoes'->>'colaborador_vinculado_id' end,
+          case when jsonb_typeof(v_resp->'permissoes') = 'string' then ((v_resp->>'permissoes')::jsonb)->>'colaborador_vinculado_id' end,
+          v_resp->>'colaborador_vinculado_id'), '')::uuid;
         if v_alvo is not null then
           select public._cpf_digitos(to_jsonb(p)->'dados_admissao') into v_resp_cpf from public.perfis p where p.id = v_alvo;
         end if;
