@@ -99,7 +99,10 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi):
         if not cpf:
             raise SystemExit("batida NSR %s sem CPF do colaborador — AFD nao gerado." % b["nsr"])
         campos = (num(b["nsr"], 9) + "7" + dh(b["data_hora"]) + num(cpf, 12) + dh(b["criado_em"])
-                  + COLETOR.get(b.get("origem"), "05") + "0")
+                  + COLETOR.get(b.get("origem"), "05")
+                  # on-line ("0") / off-line ("1"): batida feita sem internet e enviada depois
+                  # fica com o alerta 'envio_atrasado' (a Edge Function grava o horario do celular).
+                  + ("1" if "envio_atrasado" in str(b.get("alerta") or "") else "0"))
         h = hashlib.sha256((campos + hash_ant).encode("latin-1")).hexdigest()
         hash_ant = h
         linhas.append((b["nsr"], campos + h))
