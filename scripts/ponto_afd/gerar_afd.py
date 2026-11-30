@@ -18,7 +18,7 @@ Premissas (o leiaute nao especifica; documentadas aqui):
     001-073, concatenados + hash do tipo 7 anterior do arquivo, se houver ).
   * CRC-16/KERMIT calculado sobre o texto do registro ate antes do campo CRC.
 """
-import re, argparse, base64, datetime as dt, hashlib, json, os, subprocess, sys, tempfile
+import re, argparse, base64, datetime as dt, hashlib, json, os, subprocess, sys, tempfile, unicodedata
 import urllib.request, urllib.parse, urllib.error
 
 FUSO = dt.timezone(dt.timedelta(hours=-3))  # Brasil (sem horario de verao desde 2019)
@@ -181,10 +181,168 @@ def _duracao_min(ent, sai, ref):
     return dia + int(round(noite * 60 / 52.5))
 
 
-def montar_aej(emp, batidas, perfis, ini, fim, gerado_em, inpi, dev):
+
+# ---------------------------------------------------------------- AEJ registro 07 (ausencias) — SO tipo 2
+# Mesma regra que a Clara usa pra cobrar ponto esquecido: dia em que a pessoa deveria trabalhar (escala do mes,
+# senao a jornada cadastrada), sem NENHUMA batida valida (desconsiderada pelo RH nao conta; hora corrigida vale),
+# sem ausencia aprovada, sem feriado e sem justificativa enviada. Na duvida NAO lanca falta (melhor omitir
+# do que acusar falta que nao houve). DSR (1), banco de horas (3) e folga compensatoria de feriado (4) NAO sao gerados.
+SIGLAS_FORA = {"F", "FP", "FRD", "FER", "ATM", "AF", "DES", "AD", "AL", "TR", "-", ""}
+NOMES_DIA_JS = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"]
+
+
+def _norm(t):
+    return "".join(c for c in unicodedata.normalize("NFD", str(t or "").lower()) if unicodedata.category(c) != "Mn").strip()
+
+
+def _parse_h(txt):
+    return re.search(r"(\d{1,2}):(\d{2})\s*(?:às|as|-|–)\s*(\d{1,2}):(\d{2})", str(txt or ""), re.I)
+
+
+def _jor_vigente(jor, ds):
+    raiz = jor if isinstance(jor, dict) else {}
+    hist = raiz.get("historico_alteracoes") or []
+    if hist:
+        validos = [h for h in hist if h.get("data_inicio") and str(h["data_inicio"]) <= ds]
+        base = validos or hist
+        return sorted(base, key=lambda h: str(h.get("data_inicio") or ""), reverse=True)[0]
+    return raiz
+
+
+def deve_trabalhar(jornada, ds, linha_escala):
+    """True so quando ha certeza de que o dia e de trabalho."""
+    jor = _jor_vigente(jornada, ds) or {}
+    if linha_escala:
+        dias = linha_escala.get("dias") or {}
+        d = dias.get(str(int(ds[8:10]))) or dias.get(int(ds[8:10]))
+        if not d:
+            return False
+        sigla = str(d.get("sigla") or "").upper().strip()
+        hor = str(d.get("horario") or "")
+        if sigla in SIGLAS_FORA or re.search("folga", hor, re.I):
+            return False
+        return bool(_parse_h(hor) or _parse_h(jor.get("horario")))
+    data = dt.date.fromisoformat(ds)
+    if "12x36" in str(jor.get("tipo") or ""):
+        if not jor.get("data_inicio") or not jor.get("horario"):
+            return False
+        diff = (data - dt.date.fromisoformat(str(jor["data_inicio"])[:10])).days
+        primeiro = (jor.get("status_inicio") or "Trabalho") == "Trabalho"
+        trab = primeiro if diff % 2 == 0 else (not primeiro)
+        return bool(trab and _parse_h(jor["horario"]))
+    c = (jor.get("escala") or {}).get(NOMES_DIA_JS[(data.weekday() + 1) % 7])
+    if c:
+        if c.get("status") == "Folga":
+            return False
+        return bool(_parse_h(c.get("horario")))
+    return False
+
+
+def _hora_valida(cartao, campo):
+    c = (cartao.get("correcoes") or {}).get(campo) if isinstance(cartao.get("correcoes"), dict) else None
+    if c and c.get("desconsiderada"):
+        return None
+    if c and c.get("hora"):
+        return c["hora"]
+    return cartao.get(campo + "_hora")
+
+
+def calcular_faltas(sb, perfis, ini, fim):
+    """-> (lista [(colaborador_id, 'AAAA-MM-DD')], avisos). Nunca levanta: qualquer falha vira aviso."""
+    avisos, faltas = [], []
+    try:
+        ids = sorted(perfis)
+        if not ids:
+            return [], avisos
+        hoje = dt.datetime.now(FUSO).date()
+        ult = min(dt.date.fromisoformat(fim), hoje - dt.timedelta(days=1))
+        d0 = dt.date.fromisoformat(ini)
+        if ult < d0:
+            return [], avisos
+        lista = ",".join(ids)
+        cfg = {c["colaborador_id"]: str(c.get("data_inicio_ponto") or "")[:10]
+               for c in sb.select("config_ponto_whatsapp", "select=colaborador_id,data_inicio_ponto&colaborador_id=in.(%s)" % lista)}
+        cartoes = {}
+        for c in sb.select("pontos_diarios_whatsapp",
+                           "select=colaborador_id,data,entrada_hora,ida_refeicao_hora,volta_refeicao_hora,saida_hora,correcoes"
+                           "&colaborador_id=in.(%s)&data=gte.%s&data=lte.%s" % (lista, d0, ult)):
+            cartoes[(c["colaborador_id"], str(c["data"])[:10])] = c
+        aus = sb.select("ausencias", "select=colaborador_id,data_inicio,data_fim&status=eq.Aprovado&colaborador_id=in.(%s)"
+                        "&data_inicio=lte.%s&data_fim=gte.%s" % (lista, ult, d0))
+        ocs = sb.select("ocorrencias_ponto", "select=colaborador_id,data_falha,status&colaborador_id=in.(%s)"
+                        "&data_falha=gte.%s&data_falha=lte.%s" % (lista, d0, ult))
+        ferias = sb.select("feriados_unidade", "select=data,unidade,recorrente")
+        unidades = sorted({p.get("unidade") for p in perfis.values() if p.get("unidade")})
+        meses = sorted({str(d0 + dt.timedelta(days=i))[:7] for i in range((ult - d0).days + 1)})
+        escalas = {}
+        if unidades:
+            q = "select=unidade,mes_ano,dados_escala,created_at&unidade=in.(%s)&mes_ano=in.(%s)&order=created_at.desc" % (
+                ",".join(urllib.parse.quote('"%s"' % u) for u in unidades), ",".join(meses))
+            for e in sb.select("escalas_mensais", q):
+                k = (e["unidade"], e["mes_ano"])
+                if k in escalas:
+                    continue
+                linhas = e.get("dados_escala")
+                if isinstance(linhas, str):
+                    try:
+                        linhas = json.loads(linhas)
+                    except Exception:
+                        linhas = None
+                if isinstance(linhas, list):
+                    escalas[k] = linhas
+
+        def e_feriado(ds, unidade):
+            for f in ferias:
+                fd = str(f.get("data") or "")[:10]
+                if not fd or (f.get("unidade") and f["unidade"] != unidade):
+                    continue
+                if fd == ds or (f.get("recorrente") and fd[5:] == ds[5:]):
+                    return True
+            return False
+
+        ignorados = 0
+        for cid in ids:
+            p = perfis[cid]
+            inicio = cfg.get(cid)
+            if not inicio or p.get("status") != "Ativo":
+                ignorados += 1
+                continue
+            alvo = _norm(p.get("nome"))
+            for i in range((ult - d0).days + 1):
+                ds = str(d0 + dt.timedelta(days=i))
+                if ds < inicio:
+                    continue
+                arr = escalas.get((p.get("unidade"), ds[:7]))
+                linha = None
+                if arr:
+                    linha = next((l for l in arr if str(l.get("id_colaborador")) == str(cid)), None) or \
+                        next((l for l in arr if _norm(l.get("nome")) == alvo), None)
+                if not deve_trabalhar(p.get("jornada"), ds, linha):
+                    continue
+                cartao = cartoes.get((cid, ds))
+                if cartao and any(_hora_valida(cartao, k) for k in ("entrada", "ida_refeicao", "volta_refeicao", "saida")):
+                    continue
+                if any(a["colaborador_id"] == cid and a["data_inicio"] <= ds <= a["data_fim"] for a in aus):
+                    continue
+                if any(o["colaborador_id"] == cid and str(o["data_falha"])[:10] == ds and o.get("status") != "Aguardando Colaborador" for o in ocs):
+                    continue
+                if e_feriado(ds, p.get("unidade")):
+                    continue
+                faltas.append((cid, ds))
+        if ignorados:
+            avisos.append("registro 07: %d colaborador(es) sem data de inicio do ponto ou nao Ativo(s) ficaram sem faltas calculadas" % ignorados)
+    except SystemExit:
+        raise
+    except Exception as e:
+        avisos.append("registro 07 (faltas) NAO gerado por erro: %s" % type(e).__name__)
+        return [], avisos
+    return faltas, avisos
+
+
+def montar_aej(emp, batidas, perfis, ini, fim, gerado_em, inpi, dev, faltas07=None):
     """Registros 01, 02, 03, 04, 05, 08 e 99 (campos separados por '|', sem '|' no fim).
     PENDENTE: registro 07 (ausencias/banco de horas) — depende do tratamento de ponto."""
-    avisos = ["registro 07 (ausencias/banco de horas) nao gerado"]
+    avisos = ["registro 07: gerado SO o tipo 2 (falta nao justificada); DSR (1), banco de horas (3) e folga compensatoria de feriado (4) NAO gerados (regras a definir)"]
     cnpj = num(emp["cnpj"], 14)
     cab = ["|".join(["01", "1", cnpj, "", "", _lat(emp["razao"], 150), ini, fim, dh(gerado_em), "002"]),
            "|".join(["02", "1", "3", num(inpi, 17)])]
@@ -251,7 +409,15 @@ def montar_aej(emp, batidas, perfis, ini, fim, gerado_em, inpi, dev):
         avisos.append("%d jornada(s) sem horario contratual cadastrado (folga/sem jornada): codHorContratual vazio" % sem_horario)
     if not dev.get("email"):
         avisos.append("registro 08 sem e-mail do desenvolvedor (defina DEV_EMAIL)")
-    L = cab + vincs + horarios + marcas
+    regs07 = []
+    for cid, ds in sorted(faltas07 or [], key=lambda x: (perfis.get(x[0], {}).get("cpf") or "", x[1])):
+        cpf = perfis.get(cid, {}).get("cpf")
+        if cpf in vinc:
+            regs07.append("|".join(["07", str(vinc[cpf]), "2", ds, "", ""]))
+            cont[7] += 1
+    if faltas07 and len(regs07) < len(faltas07):
+        avisos.append("registro 07: %d falta(s) de colaborador(es) sem nenhuma batida no periodo ficaram de fora (nao ha vinculo no AEJ)" % (len(faltas07) - len(regs07)))
+    L = cab + vincs + horarios + marcas + regs07
     L.append("|".join(["08", _lat(dev["nome"], 150), _lat(dev["versao"], 8), "1", num(dev["cnpj"], 14),
                        _lat(dev["razao"], 150), _lat(dev.get("email"), 50)]))
     cont[8] = 1
@@ -299,7 +465,7 @@ def carregar_perfis(sb, ids):
     ids = sorted(set(ids))
     for i in range(0, len(ids), 50):
         lote = ",".join(ids[i:i + 50])
-        for p in sb.select("perfis", "select=id,nome,dados_admissao&id=in.(%s)" % lote):
+        for p in sb.select("perfis", "select=id,nome,unidade,status,dados_admissao&id=in.(%s)" % lote):
             da = p.get("dados_admissao") or {}
             if isinstance(da, str):
                 try:
@@ -307,7 +473,7 @@ def carregar_perfis(sb, ids):
                 except Exception:
                     da = {}
             perfis[p["id"]] = {"nome": p.get("nome"), "cpf": "".join(c for c in str(da.get("cpf") or "") if c.isdigit()),
-                               "jornada": da.get("jornada")}
+                               "jornada": da.get("jornada"), "unidade": p.get("unidade"), "status": p.get("status")}
     return perfis
 
 
@@ -390,7 +556,9 @@ def main():
     open(caminho, "wb").write(texto.encode("latin-1"))
     dev = {"nome": "Soul Gestao - Ponto", "versao": os.environ.get("PTRP_VERSAO", "1.0"), "cnpj": emp["cnpj"],
            "razao": emp["razao"], "email": os.environ.get("DEV_EMAIL", "")}
-    aej, cont_aej, avisos = montar_aej(emp, batidas, perfis, a.ini, a.fim, gerado, a.inpi, dev)
+    faltas07, avisos07 = calcular_faltas(sb, perfis, a.ini, a.fim)
+    aej, cont_aej, avisos = montar_aej(emp, batidas, perfis, a.ini, a.fim, gerado, a.inpi, dev, faltas07)
+    avisos = avisos + avisos07
     print("AEJ registros:", cont_aej)
     for av in avisos:
         print("AVISO AEJ:", av)
