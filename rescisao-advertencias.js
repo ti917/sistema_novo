@@ -318,7 +318,24 @@
         } catch (e) { return ''; }
     }
 
-    function painelHtml(resc) {
+    // Carta(s) que EXISTEM no sistema pro colaborador mas não foram anexadas ao pedido (quem lançou
+    // marcou "não orientado" ou o pedido é antigo): busca na hora, só leitura, pra Diretoria/RH poderem ver.
+    async function preencherAoVivo() {
+        const nos = document.querySelectorAll('[data-rescadv-live]:not([data-rescadv-ok])');
+        for (const no of nos) {
+            no.setAttribute('data-rescadv-ok', '1');
+            try {
+                const r = await supabaseClient.from('advertencias')
+                    .select('id, gravidade, status, motivo, datas_ocorrencia, carta_rh, documento_assinado, created_at')
+                    .eq('colaborador_id', no.getAttribute('data-rescadv-live')).order('created_at', { ascending: false }).limit(200);
+                if (r.error) throw r.error;
+                const lista = (r.data || []).filter(cartaValida).map(resumoCarta).slice(0, MIN_CARTAS);
+                no.innerHTML = lista.length ? lista.map(cartaHtml).join('') : '<span style="font-size:0.8rem; opacity:.7;">Nenhuma carta assinada encontrada.</span>';
+            } catch (e) { no.innerHTML = '<span style="font-size:0.8rem; opacity:.7;">Não foi possível carregar as cartas agora.</span>'; }
+        }
+    }
+
+    function painelHtml(resc, colabId) {
         try {
             const i = resc && resc.advertencias_info;
             if (!i) return '';
@@ -333,7 +350,11 @@
             const resumo = i.orientado_por_carta === false
                 ? '<b>Não foi orientado</b> por carta de advertência.'
                 : `Foi orientado por carta de advertência: <b>${total}</b> carta(s) assinada(s) no sistema${total < MIN_CARTAS ? ' (menos de ' + MIN_CARTAS + ')' : ''}.`;
-            const cartas = (i.cartas || []).length ? `<div class="rescadv-sub">Cartas anexadas</div><div class="rescadv-cartas">${i.cartas.map(cartaHtml).join('')}</div>` : '';
+            let cartas = (i.cartas || []).length ? `<div class="rescadv-sub">Cartas anexadas</div><div class="rescadv-cartas">${i.cartas.map(cartaHtml).join('')}</div>` : '';
+            if (!cartas && colabId && total > 0) {
+                cartas = `<div class="rescadv-sub">Carta(s) encontrada(s) no sistema (não anexadas ao pedido)</div><div class="rescadv-cartas" data-rescadv-live="${esc(colabId)}"><span style="font-size:0.8rem; opacity:.7;">Carregando...</span></div>`;
+                setTimeout(preencherAoVivo, 80);
+            }
             const just = (!i.urgente && i.justificativa && !mesmo(i.justificativa))
                 ? `<div class="rescadv-msg aviso" style="color: var(--cor-texto-principal); background: rgba(127,127,127,.08); border-color: var(--cor-borda);"><i class="fa-solid fa-comment-dots"></i><div><b>Justificativa de quem lançou</b><small style="opacity:1;">${esc(i.justificativa)}</small></div></div>` : '';
             const nv = i.nao_verificado ? '<div class="rescadv-msg aviso"><i class="fa-solid fa-triangle-exclamation"></i><div>As advertências não puderam ser conferidas automaticamente no lançamento.</div></div>' : '';
