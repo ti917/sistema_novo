@@ -30847,8 +30847,14 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
         const { count } = await supabaseClient.from('escalas_mensais').select('*', { count: 'exact', head: true }).eq('unidade', unidade);
         
         if (usuarioAtual.perfil === 'Gestor' && count > 0 && isMesAnteriorNoPassado) {
-            const { data: escAnt } = await supabaseClient.from('escalas_mensais').select('fechada').eq('mes_ano', mesAnteriorStr).eq('unidade', unidade).maybeSingle();
-            if (escAnt && !escAnt.fechada) { 
+            // 👥 (01/12/2026) gestor com cargos marcados que já trancou a SUA parte do mês passado não volta pra lá por causa do outro gestor
+            let escAnt = null;
+            {
+                const rAnt = await supabaseClient.from('escalas_mensais').select('fechada, trancas_por_gestor').eq('mes_ano', mesAnteriorStr).eq('unidade', unidade).maybeSingle();
+                if (rAnt.error) { const rAnt2 = await supabaseClient.from('escalas_mensais').select('fechada').eq('mes_ano', mesAnteriorStr).eq('unidade', unidade).maybeSingle(); escAnt = rAnt2.data; }
+                else escAnt = rAnt.data;
+            }
+            if (escAnt && !escAnt.fechada && !window._trancaDoGestorLogado(escAnt, unidade)) { 
                 await mostrarAvisoModal(`A escala do mês passado <b>(${String(mesAnterior).padStart(2, '0')}/${anoAnterior})</b> encerrou e não foi fechada definitivamente.<br><br>O sistema vai retornar para o mês pendente.`, '⛔ Acesso Bloqueado');
                 document.getElementById('filtro-mes-escala').value = mesAnteriorStr;
                 loading.classList.add('hidden');
@@ -30860,16 +30866,24 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
         const { data: escalasSalvas } = await supabaseClient.from('escalas_mensais').select('*').eq('mes_ano', mesAno).eq('unidade', unidade).order('created_at', { ascending: false }).limit(1);
         const escalaSalva = (escalasSalvas && escalasSalvas.length > 0) ? escalasSalvas[0] : null;
 
-        if (escalaSalva && escalaSalva.fechada) {
+        // 👥 (01/12/2026) gestor com cargos marcados que já trancou a SUA parte vê a escala dele trancada (a da unidade segue aberta pros outros)
+        const _minhaTrancaEsc = window._escalaIgnorarTrancas ? null : window._trancaDoGestorLogado(escalaSalva, unidade);
+        if (escalaSalva && (escalaSalva.fechada || _minhaTrancaEsc)) {
             escalaMesAtualGerada = typeof escalaSalva.dados_escala === 'string' ? JSON.parse(escalaSalva.dados_escala) : escalaSalva.dados_escala;
             escalaMesAtualGerada = window._escalaSoDoGestor(escalaMesAtualGerada, unidade); // gestor com cargos marcados: só as linhas dos cargos dele
             window.atualizarFiltroCargosPorUnidade(escalaMesAtualGerada);
 
-            assinaturaEscalaAtual = escalaSalva.assinatura;
-            window.nomeAssinaturaEscala = escalaSalva.assinado_por || 'Responsável não identificado';
+            assinaturaEscalaAtual = escalaSalva.fechada ? escalaSalva.assinatura : _minhaTrancaEsc.assinatura;
+            window.nomeAssinaturaEscala = (escalaSalva.fechada ? escalaSalva.assinado_por : _minhaTrancaEsc.assinado_por) || 'Responsável não identificado';
             
             await window.carregarMapaPontoEscala(escalaMesAtualGerada, mesAno);
             renderizarTabelaHTML(escalaMesAtualGerada, mesAno, true);
+            if (!escalaSalva.fechada) {
+                try {
+                    const avisoTr = containerTabela.firstElementChild;
+                    if (avisoTr) avisoTr.innerHTML = '<i class="fa-solid fa-lock"></i> A sua parte da escala já foi trancada e assinada. A dos outros gestores da unidade continua aberta.';
+                } catch (eAv) {}
+            }
             grupoBotoes.classList.remove('hidden'); 
 
             if (usuarioAtual.perfil === 'Admin') {
@@ -31100,6 +31114,8 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
             
             escalaMesAtualGerada = algoritmoGeradorDeEscala(colaboradores, mesAno, ocorrenciasMescladas, unidade, resPonto.data || [], resFerias.data || [], resPlantao.data || [], resTrocas.data || []);
             escalaMesAtualGerada = window._escalaSoDoGestor(escalaMesAtualGerada, unidade);
+            // 🔒 (01/12/2026) linhas que algum gestor já trancou ficam como foram salvas (não são refeitas por RH nem por outro gestor)
+            if (escalaSalva && !window._escalaIgnorarTrancas) escalaMesAtualGerada = window._preservarLinhasTrancadas(escalaMesAtualGerada, escalaSalva);
             window.updatedFiltroCargosPorUnidade = window.atualizarFiltroCargosPorUnidade ? window.atualizarFiltroCargosPorUnidade(escalaMesAtualGerada) : null;
 
             if (escalaSalva) {
@@ -34883,7 +34899,10 @@ async function salvarEscalaNoBanco() {
     const unidade = document.getElementById('filtro-unidade-escala').value;
 
     const mesAnoBR = String(mesAno).split('-').reverse().join('/');
-    const confirmado = await mostrarConfirmacao(`Deseja realmente TRANCAR a escala de ${mesAnoBR}? Ela receberá sua assinatura.`, "Trancar Escala");
+    const _soMinhaParte = window._gestorTemCargosNaUnidade(unidade);
+    const confirmado = await mostrarConfirmacao(_soMinhaParte
+        ? `Deseja realmente TRANCAR a sua parte da escala de ${mesAnoBR} (os cargos que você cuida)? Ela receberá sua assinatura.`
+        : `Deseja realmente TRANCAR a escala de ${mesAnoBR}? Ela receberá sua assinatura.`, "Trancar Escala");
     if(!confirmado) return;
 
     // Mês ainda não terminou (atual ou futuro): pede uma segunda confirmação antes de trancar
@@ -35289,14 +35308,26 @@ window.confirmarTrancarEscala = async function(usarCadastrada) {
         }
 
         // 2. Salva o texto Base64 DIRETAMENTE na tabela (Coluna assinatura)
-        const { error: errUpdate } = await supabaseClient.from('escalas_mensais')
-            .update({ fechada: true, assinatura: base64Signature, assinado_por: assinadoPor })
-            .eq('mes_ano', mesAno).eq('unidade', unidade);
-            
-        if (errUpdate) throw errUpdate;
+        // 👥 (01/12/2026) Gestor com cargos marcados nesta unidade tranca SÓ A PARTE DELE (cada gestor assina a sua);
+        // a escala da unidade só fecha de vez quando todos os gestores com cargos marcados trancarem.
+        // Para todos os outros (gestor sem cargos marcados) segue EXATAMENTE como sempre foi.
+        let resTrancaParcial = null;
+        if (window._gestorTemCargosNaUnidade(unidade)) {
+            resTrancaParcial = await window._trancarMinhaParteEscala(mesAno, unidade, base64Signature, assinadoPor);
+        } else {
+            const { error: errUpdate } = await supabaseClient.from('escalas_mensais')
+                .update({ fechada: true, assinatura: base64Signature, assinado_por: assinadoPor })
+                .eq('mes_ano', mesAno).eq('unidade', unidade);
+
+            if (errUpdate) throw errUpdate;
+        }
         window.registrarAssinaturaAuditoria({ tipo: 'escala_mensal', documentoId: `${mesAno}|${unidade}`, unidade: unidade, metodo: usarCadastrada === true ? 'assinatura cadastrada' : 'assinatura desenhada', bytesAssinado: base64Signature });
 
-        await mostrarAlerta("Escala trancada e assinada com sucesso!", "sucesso");
+        if (resTrancaParcial && !resTrancaParcial.fechouUnidade) {
+            await mostrarAlerta("A sua parte da escala foi trancada e assinada! Ela fecha por completo quando os outros gestores da unidade trancarem a parte deles.", "sucesso");
+        } else {
+            await mostrarAlerta("Escala trancada e assinada com sucesso!", "sucesso");
+        }
         
         btn.innerHTML = '<i class="fa-solid fa-lock"></i> Trancar e Assinar'; 
         btn.disabled = false;
@@ -101714,6 +101745,22 @@ window.atualizarEscalaCongeladaSeNecessario = async function(dataVigencia, unida
             // 6. Devolve os filtros originais
             document.getElementById('filtro-mes-escala').value = oldMes;
             document.getElementById('filtro-unidade-escala').value = oldUni;
+        } else if (esc) {
+            // 🔒 (01/12/2026) escala aberta mas com partes trancadas por gestor: o RH aprovou algo, então refaz também as linhas trancadas
+            // (igual a escala trancada por inteiro já fazia). As assinaturas/ids guardados não mudam.
+            try {
+                const { data: escP } = await supabaseClient.from('escalas_mensais').select('id, fechada, trancas_por_gestor').eq('mes_ano', mesAno).eq('unidade', u).maybeSingle();
+                if (escP && !escP.fechada && Object.keys(window._trancasEscala(escP)).length) {
+                    const oldMesP = document.getElementById('filtro-mes-escala').value;
+                    const oldUniP = document.getElementById('filtro-unidade-escala').value;
+                    document.getElementById('filtro-mes-escala').value = mesAno;
+                    document.getElementById('filtro-unidade-escala').value = u;
+                    window._escalaIgnorarTrancas = true;
+                    try { await window.processarEscala(); } finally { window._escalaIgnorarTrancas = false; }
+                    document.getElementById('filtro-mes-escala').value = oldMesP;
+                    document.getElementById('filtro-unidade-escala').value = oldUniP;
+                }
+            } catch (eP) { window._escalaIgnorarTrancas = false; console.warn('Atualizar escala com partes trancadas:', eP); }
         }
     }
     
@@ -108456,6 +108503,78 @@ window._linhaEscalaDoGestor = function(linha, unidade) {
 window._escalaSoDoGestor = function(arr, unidade) {
     if (!Array.isArray(arr) || !window._gestorTemCargosNaUnidade(unidade)) return arr;
     return arr.filter(l => window._linhaEscalaDoGestor(l, unidade));
+};
+
+// ==========================================================================
+// 🔒 (01/12/2026) ESCALA — CADA GESTOR TRANCA A SUA PARTE
+// Só vale para Gestor com cargos marcados na unidade (escalas_mensais.trancas_por_gestor, coluna jsonb):
+//   { "<id do gestor>": { assinatura, assinado_por, em, ids: [id_colaborador das linhas dele] } }
+// Quem tranca a sua parte: as linhas dele ficam congeladas (nem o RH nem o outro gestor refazem elas ao abrir a escala)
+// e ele vê a escala dele trancada. NÃO mexe em `fechada` da unidade (que continua sendo do trancar antigo).
+// Gestor sem cargos marcados, Admin e todos os outros: nada muda, tudo igual a antes.
+// ==========================================================================
+window._escalaDadosArr = function(esc) {
+    try {
+        if (!esc) return null;
+        const d = typeof esc.dados_escala === 'string' ? JSON.parse(esc.dados_escala) : esc.dados_escala;
+        return Array.isArray(d) ? d : null;
+    } catch (e) { return null; }
+};
+window._trancasEscala = function(esc) {
+    try {
+        if (!esc || !esc.trancas_por_gestor) return {};
+        const t = typeof esc.trancas_por_gestor === 'string' ? JSON.parse(esc.trancas_por_gestor) : esc.trancas_por_gestor;
+        return (t && typeof t === 'object' && !Array.isArray(t)) ? t : {};
+    } catch (e) { return {}; }
+};
+// A tranca do gestor logado (ou null). Só existe para gestor com cargos marcados nesta unidade.
+window._trancaDoGestorLogado = function(esc, unidade) {
+    try {
+        if (!esc || !window._gestorTemCargosNaUnidade(unidade)) return null;
+        const mine = window._trancasEscala(esc)[String(usuarioAtual.id)];
+        return (mine && mine.assinatura) ? mine : null;
+    } catch (e) { return null; }
+};
+// Troca, na escala recém-calculada, as linhas já trancadas por algum gestor pela versão congelada que está salva.
+window._preservarLinhasTrancadas = function(arrGerado, esc) {
+    try {
+        if (!Array.isArray(arrGerado)) return arrGerado;
+        const t = window._trancasEscala(esc);
+        const travados = new Set();
+        Object.keys(t).forEach(k => ((t[k] && Array.isArray(t[k].ids)) ? t[k].ids : []).forEach(id => travados.add(String(id))));
+        if (!travados.size) return arrGerado;
+        const salvas = window._escalaDadosArr(esc);
+        if (!salvas) return arrGerado;
+        const mapa = new Map(salvas.map(l => [String(l.id_colaborador), l]));
+        return arrGerado.map(l => (travados.has(String(l.id_colaborador)) && mapa.has(String(l.id_colaborador))) ? mapa.get(String(l.id_colaborador)) : l);
+    } catch (e) { return arrGerado; } // na dúvida, devolve como era antes
+};
+// Grava a tranca do gestor logado (relê a escala na hora de gravar pra não pisar na tranca de outro gestor).
+window._trancarMinhaParteEscala = async function(mesAno, unidade, assinatura, assinadoPor) {
+    const { data: lista, error: errLer } = await supabaseClient.from('escalas_mensais')
+        .select('id, fechada, dados_escala, trancas_por_gestor')
+        .eq('mes_ano', mesAno).eq('unidade', unidade).order('created_at', { ascending: false }).limit(1);
+    if (errLer) {
+        if (/trancas_por_gestor/i.test(String(errLer.message || ''))) throw new Error('falta preparar o banco (coluna trancas_por_gestor). Avise o RH/TI.');
+        throw errLer;
+    }
+    const esc = (lista && lista.length) ? lista[0] : null;
+    if (!esc) throw new Error('a escala deste mês ainda não foi salva. Atualize a tela e tente de novo.');
+    if (esc.fechada) throw new Error('esta escala já está fechada.');
+    const dados = window._escalaDadosArr(esc);
+    if (!dados) throw new Error('não consegui ler a escala salva. Atualize a tela e tente de novo.');
+    const meusIds = dados.filter(l => window._linhaEscalaDoGestor(l, unidade)).map(l => String(l.id_colaborador));
+    const trancas = Object.assign({}, window._trancasEscala(esc));
+    trancas[String(usuarioAtual.id)] = {
+        assinatura: assinatura,
+        assinado_por: assinadoPor,
+        nome_gestor: usuarioAtual.nome,
+        em: new Date().toISOString(),
+        ids: meusIds
+    };
+    const { error: errGravar } = await supabaseClient.from('escalas_mensais').update({ trancas_por_gestor: trancas }).eq('id', esc.id);
+    if (errGravar) throw errGravar;
+    return { fechouUnidade: false };
 };
 
 // ==========================================================================
