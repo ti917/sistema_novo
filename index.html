@@ -30878,6 +30878,18 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
             
             await window.carregarMapaPontoEscala(escalaMesAtualGerada, mesAno);
             renderizarTabelaHTML(escalaMesAtualGerada, mesAno, true);
+            // 📄 escala fechada que teve tranca por gestor: o PDF mostra o campo de cada gestor (assinado ou "Aguardando") + quem fechou
+            window._assinaturasEscalaCache = { chave: null, slots: null };
+            if (escalaSalva.fechada && !window._gestorTemCargosNaUnidade(unidade) && Object.keys(window._trancasEscala(escalaSalva)).length) {
+                const _chaveFech = mesAno + '|' + unidade;
+                window._montarAssinaturasEscala(unidade, escalaSalva).then(sl => {
+                    const lista = (sl || []).slice();
+                    if (escalaSalva.assinatura && !lista.some(x => x.assinatura === escalaSalva.assinatura)) {
+                        lista.unshift({ id: 'fechamento', nome: escalaSalva.assinado_por || 'Responsável', assinado_por: escalaSalva.assinado_por, cargos: [], rotulo: 'Fechamento da escala', assinatura: escalaSalva.assinatura });
+                    }
+                    if (lista.length) window._assinaturasEscalaCache = { chave: _chaveFech, slots: lista };
+                }).catch(() => {});
+            }
             if (!escalaSalva.fechada) {
                 try {
                     const avisoTr = containerTabela.firstElementChild;
@@ -31145,6 +31157,10 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
                 const _chaveAss = mesAno + '|' + unidade;
                 window._montarAssinaturasEscala(unidade, escalaSalva).then(sl => {
                     window._assinaturasEscalaCache = { chave: _chaveAss, slots: sl };
+                    if (document.getElementById('filtro-mes-escala').value === mesAno && document.getElementById('filtro-unidade-escala').value === unidade) {
+                        window._mostrarFaixaTrancasGestores(sl);
+                        window._fecharEscalaSeTodosTrancaram(mesAno, unidade, escalaSalva, sl);
+                    }
                 }).catch(() => {});
             }
             btnSalvar.innerHTML = '<i class="fa-solid fa-lock"></i> Trancar Escala Definitivamente';
@@ -34578,7 +34594,7 @@ window.exportarEscalaPDFVetorial = async function(ctx) {
 
     // 👥 Unidade dividida entre gestores: um campo por gestor (nome + cargos), assinado ou "Aguardando assinatura".
     // Só quando a escala não está fechada por inteiro (aí vale a assinatura única de sempre).
-    if (!ctx.assinatura && Array.isArray(ctx.assinaturasPorGestor) && ctx.assinaturasPorGestor.length) {
+    if (Array.isArray(ctx.assinaturasPorGestor) && ctx.assinaturasPorGestor.length) {
         const LARG_CAIXA = 72;
         const porLinha = Math.max(1, Math.floor((larguraPagina - MARGEM * 2) / LARG_CAIXA));
         const ALT_LINHA = 30;
@@ -34596,9 +34612,9 @@ window.exportarEscalaPDFVetorial = async function(ctx) {
             doc.setFont('helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(0, 35, 71);
             doc.text(String(sl.assinado_por || sl.nome || 'Gestor').toUpperCase(), cx, yAssinatura + 17, { align: 'center', maxWidth: 62 });
             let yy = yAssinatura + 20;
-            if (sl.cargos && sl.cargos.length) {
+            if (sl.rotulo || (sl.cargos && sl.cargos.length)) {
                 doc.setFont('helvetica', 'normal'); doc.setFontSize(5); doc.setTextColor(71, 85, 105);
-                const linhasCargos = doc.splitTextToSize('Cargos: ' + sl.cargos.join(', '), 62).slice(0, 2);
+                const linhasCargos = doc.splitTextToSize(sl.rotulo ? String(sl.rotulo) : ('Cargos: ' + sl.cargos.join(', ')), 62).slice(0, 2);
                 doc.text(linhasCargos, cx, yy, { align: 'center' });
                 yy += linhasCargos.length * 2.4;
             }
@@ -34833,7 +34849,7 @@ window.exportarPDF = function() {
     }
 
     // 👥 Unidade dividida entre gestores: um campo de assinatura por gestor (só quando a escala ainda não está fechada por inteiro)
-    const _slotsAss = (!assinaturaEscalaAtual) ? window._slotsAssinaturaEscalaAtuais(mesAno, unidade) : null;
+    const _slotsAss = window._slotsAssinaturaEscalaAtuais(mesAno, unidade);
     if (_slotsAss) assinaturaHtml = window._htmlAssinaturasEscala(_slotsAss, dataGeracao);
 
     const logoSeguro = `<div style="background-color: #002347; color: #ffc107; padding: 10px 15px; font-size: 15px; font-weight: bold; border-radius: 6px; text-align: center; line-height: 1.2; font-family: sans-serif;">RH SOUL<br><span style="font-size: 8.5px; color: #fff;">Gestão Inteligente</span></div>`;
@@ -108663,11 +108679,47 @@ window._montarAssinaturasEscala = async function(unidade, escalaSalva) {
         const t = trancas[k];
         if (!t || !t.assinatura) return;
         const sl = porId[k] || (porId[k] = { id: k, nome: t.nome_gestor || t.assinado_por || 'Gestor', cargos: [] });
-        sl.assinatura = t.assinatura; sl.assinado_por = t.assinado_por || sl.nome;
+        sl.assinatura = t.assinatura; sl.assinado_por = t.assinado_por || sl.nome; sl.em = t.em || null;
     });
     const arr = Object.values(porId);
     if (arr.length < 2 && !Object.keys(trancas).length) return null; // sem divisão de cargos: nada muda
     return arr.length ? arr : null;
+};
+// 🟢 Faixa no topo da escala (RH / gestor sem cargos marcados): quem já trancou a sua parte e quem ainda não.
+window._mostrarFaixaTrancasGestores = function(slots) {
+    try {
+        const c = document.getElementById('container-tabela-escala');
+        if (!c) return;
+        const velha = document.getElementById('faixa-trancas-gestores');
+        if (velha) velha.remove();
+        if (!slots || !slots.length || !c.querySelector('table')) return;
+        const esc = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const quando = iso => { try { return new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); } catch (e) { return ''; } };
+        const linhas = slots.map(sl => sl.assinatura
+            ? `<div style="color:#20c997;"><i class="fa-solid fa-circle-check"></i> <b>${esc(sl.nome)}</b>: parte trancada e assinada${sl.em ? ' em ' + quando(sl.em) : ''}</div>`
+            : `<div style="color:#ffb74d;"><i class="fa-solid fa-hourglass-half"></i> <b>${esc(sl.nome)}</b>: aguardando assinatura</div>`).join('');
+        c.insertAdjacentHTML('afterbegin', `<div id="faixa-trancas-gestores" style="background: rgba(255,255,255,0.04); border: 1px solid rgba(148,163,184,0.3); padding: 10px 14px; border-radius: 8px; margin-bottom: 15px; font-size: 0.85rem; line-height: 1.7;"><div style="color: var(--cor-texto-secundario); font-weight: bold; margin-bottom: 4px;"><i class="fa-solid fa-lock"></i> Fechamento da escala por gestor</div>${linhas}</div>`);
+    } catch (e) {}
+};
+// 🔒 Quando TODOS os gestores que dividem a unidade já trancaram a sua parte, o RH (Admin) fecha a escala da unidade (tarja vermelha).
+// Só o Admin faz isso (é quem enxerga o cadastro de todos os gestores); exige pelo menos 2 gestores com cargos marcados.
+window._fecharEscalaSeTodosTrancaram = async function(mesAno, unidade, escalaSalva, slots) {
+    try {
+        if (!usuarioAtual || usuarioAtual.perfil !== 'Admin') return;
+        if (!escalaSalva || escalaSalva.fechada || !Array.isArray(slots) || slots.length < 2) return;
+        if (!slots.every(sl => !!sl.assinatura)) return;
+        if (document.getElementById('filtro-mes-escala').value !== mesAno || document.getElementById('filtro-unidade-escala').value !== unidade) return;
+        const trancas = window._trancasEscala(escalaSalva);
+        let ult = null;
+        Object.keys(trancas).forEach(k => { const t = trancas[k]; if (t && t.assinatura && (!ult || String(t.em || '') > String(ult.em || ''))) ult = t; });
+        if (!ult) return;
+        const { error } = await supabaseClient.from('escalas_mensais')
+            .update({ fechada: true, assinatura: ult.assinatura, assinado_por: ult.assinado_por || ult.nome_gestor })
+            .eq('id', escalaSalva.id).eq('fechada', false);
+        if (error) return;
+        mostrarAlerta('Todos os gestores trancaram a sua parte: a escala da unidade foi fechada definitivamente.', 'sucesso');
+        await window.processarEscala();
+    } catch (e) { console.warn('Fechar escala (todos trancaram):', e); }
 };
 window._slotsAssinaturaEscalaAtuais = function(mesAno, unidade) {
     try {
@@ -108679,7 +108731,7 @@ window._slotsAssinaturaEscalaAtuais = function(mesAno, unidade) {
 window._htmlAssinaturasEscala = function(slots, dataGeracao) {
     const esc = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const caixas = slots.map(sl => {
-        const cargos = (sl.cargos && sl.cargos.length) ? esc(sl.cargos.join(', ')) : '';
+        const cargos = sl.rotulo ? esc(sl.rotulo) : ((sl.cargos && sl.cargos.length) ? esc(sl.cargos.join(', ')) : '');
         return `
         <div style="text-align: center; width: 250px; page-break-inside: avoid;">
             ${sl.assinatura
@@ -108687,7 +108739,7 @@ window._htmlAssinaturasEscala = function(slots, dataGeracao) {
                 : `<div style="height: 70px;"></div>`}
             <div style="border-top: 1px solid #002347; width: 100%; margin: 0 auto 5px auto;"></div>
             <b style="font-size: 11px; color: #002347; text-transform: uppercase; display: block;">${esc(sl.assinado_por || sl.nome)}</b>
-            ${cargos ? `<span style="font-size: 8.5px; color: #475569; display: block; margin-top: 2px;">Cargos: ${cargos}</span>` : ''}
+            ${cargos ? `<span style="font-size: 8.5px; color: #475569; display: block; margin-top: 2px;">${sl.rotulo ? '' : 'Cargos: '}${cargos}</span>` : ''}
             <span style="font-size: 8.5px; color: ${sl.assinatura ? '#475569' : '#94a3b8'}; font-style: italic; display: block; margin-top: 2px;">${sl.assinatura ? 'Parte da escala trancada e homologada eletronicamente.' : 'Aguardando assinatura'}</span>
         </div>`;
     }).join('');
