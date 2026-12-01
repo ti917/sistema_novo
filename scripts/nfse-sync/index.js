@@ -82,7 +82,10 @@ function processarLote(lote, cnpjCert, mapaCnpjUnidade) {
         catch (_e) { xml = Buffer.from(b64, "base64").toString("utf-8"); }
         const n = lerNfse(xml);
         if (!n) { r.outras++; continue; }
-        if (!n.destinatarioCnpj || !(mapaCnpjUnidade.has(n.destinatarioCnpj) || n.destinatarioCnpj.slice(0, 8) === raizCert)) {
+        // 01/12/2026: se a nota foi EMITIDA pela empresa (prestadora) para um cliente, ela e' "enviada" mesmo que o
+        // CNPJ do cliente esteja cadastrado numa unidade (ex.: Santa Casa de Chavantes = HMVP). Antes ela caia em "recebidas".
+        const emitidaPelaEmpresaParaOutro = !!(n.emitenteCnpj && n.emitenteCnpj.slice(0, 8) === raizCert && !(n.destinatarioCnpj && n.destinatarioCnpj.slice(0, 8) === raizCert));
+        if (emitidaPelaEmpresaParaOutro || !n.destinatarioCnpj || !(mapaCnpjUnidade.has(n.destinatarioCnpj) || n.destinatarioCnpj.slice(0, 8) === raizCert)) {
             if (n.emitenteCnpj && n.emitenteCnpj.slice(0, 8) === raizCert) {
                 // Emitida pela empresa (prestadora): vai pra aba Notas Enviadas. O "cliente" e' o tomador.
                 r.emitidasPelaEmpresa++;
