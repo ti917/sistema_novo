@@ -31139,6 +31139,14 @@ window.concluirRescisaoCartaPunho = async function(idColab) {
 
             await window.carregarMapaPontoEscala(escalaMesAtualGerada, mesAno);
             renderizarTabelaHTML(escalaMesAtualGerada, mesAno, false);
+            // 📄 campos de assinatura por gestor (PDF do RH) — calcula em segundo plano; se falhar, o PDF sai como sempre saiu
+            window._assinaturasEscalaCache = { chave: null, slots: null };
+            if (!window._gestorTemCargosNaUnidade(unidade)) {
+                const _chaveAss = mesAno + '|' + unidade;
+                window._montarAssinaturasEscala(unidade, escalaSalva).then(sl => {
+                    window._assinaturasEscalaCache = { chave: _chaveAss, slots: sl };
+                }).catch(() => {});
+            }
             btnSalvar.innerHTML = '<i class="fa-solid fa-lock"></i> Trancar Escala Definitivamente';
             btnSalvar.disabled = false;
             
@@ -34568,6 +34576,41 @@ window.exportarEscalaPDFVetorial = async function(ctx) {
         yAssinatura = ALTURA_CABECALHO + 8;
     }
 
+    // 👥 Unidade dividida entre gestores: um campo por gestor (nome + cargos), assinado ou "Aguardando assinatura".
+    // Só quando a escala não está fechada por inteiro (aí vale a assinatura única de sempre).
+    if (!ctx.assinatura && Array.isArray(ctx.assinaturasPorGestor) && ctx.assinaturasPorGestor.length) {
+        const LARG_CAIXA = 72;
+        const porLinha = Math.max(1, Math.floor((larguraPagina - MARGEM * 2) / LARG_CAIXA));
+        const ALT_LINHA = 30;
+        let col = 0;
+        for (let i = 0; i < ctx.assinaturasPorGestor.length; i++) {
+            const sl = ctx.assinaturasPorGestor[i];
+            if (col >= porLinha) { col = 0; yAssinatura += ALT_LINHA; }
+            if (yAssinatura + ALT_LINHA > alturaPagina - 8) { doc.addPage(); desenharCabecalho(); yAssinatura = ALTURA_CABECALHO + 8; col = 0; }
+            const cx = larguraPagina - MARGEM - (LARG_CAIXA / 2) - (col * LARG_CAIXA);
+            col++;
+            const img = sl.assinatura ? await window._imagemParaDataURL(sl.assinatura) : null;
+            if (img) { try { doc.addImage(img, 'PNG', cx - 20, yAssinatura - 2, 40, 13, undefined, 'FAST'); } catch (e) {} }
+            doc.setDrawColor(0, 35, 71); doc.setLineWidth(0.3);
+            doc.line(cx - 30, yAssinatura + 13, cx + 30, yAssinatura + 13);
+            doc.setFont('helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(0, 35, 71);
+            doc.text(String(sl.assinado_por || sl.nome || 'Gestor').toUpperCase(), cx, yAssinatura + 17, { align: 'center', maxWidth: 62 });
+            let yy = yAssinatura + 20;
+            if (sl.cargos && sl.cargos.length) {
+                doc.setFont('helvetica', 'normal'); doc.setFontSize(5); doc.setTextColor(71, 85, 105);
+                const linhasCargos = doc.splitTextToSize('Cargos: ' + sl.cargos.join(', '), 62).slice(0, 2);
+                doc.text(linhasCargos, cx, yy, { align: 'center' });
+                yy += linhasCargos.length * 2.4;
+            }
+            doc.setFont('helvetica', 'italic'); doc.setFontSize(5); doc.setTextColor(sl.assinatura ? 71 : 148, sl.assinatura ? 85 : 163, sl.assinatura ? 105 : 184);
+            doc.text(sl.assinatura ? 'Parte da escala trancada e homologada eletronicamente.' : 'Aguardando assinatura', cx, yy, { align: 'center' });
+        }
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(4.5); doc.setTextColor(148, 163, 184);
+        doc.text(`Data de Emissão: ${ctx.dataGeracao}`, larguraPagina - MARGEM, yAssinatura + ALT_LINHA - 1, { align: 'right' });
+        doc.save(`Escala_${ctx.unidade}_${ctx.mes}-${ctx.ano}.pdf`);
+        return;
+    }
+
     const centroAssinatura = larguraPagina - MARGEM - 40;
 
     if (assinaturaDataUrl) {
@@ -34789,6 +34832,10 @@ window.exportarPDF = function() {
         </div>`;
     }
 
+    // 👥 Unidade dividida entre gestores: um campo de assinatura por gestor (só quando a escala ainda não está fechada por inteiro)
+    const _slotsAss = (!assinaturaEscalaAtual) ? window._slotsAssinaturaEscalaAtuais(mesAno, unidade) : null;
+    if (_slotsAss) assinaturaHtml = window._htmlAssinaturasEscala(_slotsAss, dataGeracao);
+
     const logoSeguro = `<div style="background-color: #002347; color: #ffc107; padding: 10px 15px; font-size: 15px; font-weight: bold; border-radius: 6px; text-align: center; line-height: 1.2; font-family: sans-serif;">RH SOUL<br><span style="font-size: 8.5px; color: #fff;">Gestão Inteligente</span></div>`;
 
     const mioloHTML = `
@@ -34838,7 +34885,8 @@ window.exportarPDF = function() {
             ano: ano,
             dataGeracao: dataGeracao,
             assinatura: (typeof assinaturaEscalaAtual !== 'undefined' ? assinaturaEscalaAtual : null),
-            nomeAssinatura: window.nomeAssinaturaEscala
+            nomeAssinatura: window.nomeAssinaturaEscala,
+            assinaturasPorGestor: _slotsAss
         }).then(() => {
             mostrarAlerta("Download do PDF concluído com sucesso!", "sucesso");
         }).catch(err => {
@@ -108575,6 +108623,60 @@ window._trancarMinhaParteEscala = async function(mesAno, unidade, assinatura, as
     const { error: errGravar } = await supabaseClient.from('escalas_mensais').update({ trancas_por_gestor: trancas }).eq('id', esc.id);
     if (errGravar) throw errGravar;
     return { fechouUnidade: false };
+};
+// 📄 (01/12/2026) PDF/impressão da escala feito pelo RH (ou por gestor sem cargos marcados) com mais de um gestor dividindo a unidade:
+// em vez de uma linha só "Assinatura do Responsável", mostra UM CAMPO POR GESTOR (nome + cargos dele), assinado ou "Aguardando assinatura".
+window._assinaturasEscalaCache = { chave: null, slots: null };
+window._montarAssinaturasEscala = async function(unidade, escalaSalva) {
+    const trancas = window._trancasEscala(escalaSalva);
+    const porId = {};
+    try {
+        const { data: gs } = await supabaseClient.from('perfis').select('id, nome, unidade, permissoes, status').eq('perfil', 'Gestor');
+        (gs || []).forEach(g => {
+            if (g.status === 'Excluído' || g.status === 'Desligado' || g.status === 'Cancelado(a)') return;
+            if (!String(g.unidade || '').split(',').map(x => x.trim()).includes(unidade)) return;
+            const l = g.permissoes && g.permissoes.cargos_por_unidade && g.permissoes.cargos_por_unidade[unidade];
+            if (!Array.isArray(l) || !l.length) return;
+            porId[String(g.id)] = { id: String(g.id), nome: g.nome, cargos: l.slice(), assinatura: null, assinado_por: null };
+        });
+    } catch (e) {}
+    Object.keys(trancas).forEach(k => {
+        const t = trancas[k];
+        if (!t || !t.assinatura) return;
+        const sl = porId[k] || (porId[k] = { id: k, nome: t.nome_gestor || t.assinado_por || 'Gestor', cargos: [] });
+        sl.assinatura = t.assinatura; sl.assinado_por = t.assinado_por || sl.nome;
+    });
+    const arr = Object.values(porId);
+    if (arr.length < 2 && !Object.keys(trancas).length) return null; // sem divisão de cargos: nada muda
+    return arr.length ? arr : null;
+};
+window._slotsAssinaturaEscalaAtuais = function(mesAno, unidade) {
+    try {
+        const c = window._assinaturasEscalaCache;
+        if (c && c.chave === mesAno + '|' + unidade && Array.isArray(c.slots) && c.slots.length) return c.slots;
+    } catch (e) {}
+    return null;
+};
+window._htmlAssinaturasEscala = function(slots, dataGeracao) {
+    const esc = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const caixas = slots.map(sl => {
+        const cargos = (sl.cargos && sl.cargos.length) ? esc(sl.cargos.join(', ')) : '';
+        return `
+        <div style="text-align: center; width: 250px; page-break-inside: avoid;">
+            ${sl.assinatura
+                ? `<img src="${sl.assinatura}" style="max-height: 70px; max-width: 220px; margin-bottom: 5px; object-fit: contain;">`
+                : `<div style="height: 70px;"></div>`}
+            <div style="border-top: 1px solid #002347; width: 100%; margin: 0 auto 5px auto;"></div>
+            <b style="font-size: 11px; color: #002347; text-transform: uppercase; display: block;">${esc(sl.assinado_por || sl.nome)}</b>
+            ${cargos ? `<span style="font-size: 8.5px; color: #475569; display: block; margin-top: 2px;">Cargos: ${cargos}</span>` : ''}
+            <span style="font-size: 8.5px; color: ${sl.assinatura ? '#475569' : '#94a3b8'}; font-style: italic; display: block; margin-top: 2px;">${sl.assinatura ? 'Parte da escala trancada e homologada eletronicamente.' : 'Aguardando assinatura'}</span>
+        </div>`;
+    }).join('');
+    return `
+    <div style="margin-top: 40px; page-break-inside: avoid; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 28px; padding-right: 40px; font-family: sans-serif;">
+        ${caixas}
+    </div>
+    <div style="text-align: right; padding-right: 40px; font-family: sans-serif; font-size: 8px; color: #94a3b8; margin-top: 6px;">Data de Emissão: ${esc(dataGeracao)}</div>`;
 };
 
 // ==========================================================================
