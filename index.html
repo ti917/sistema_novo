@@ -121757,6 +121757,101 @@ window.pontoListaIniciarPicker = function() {
         }
     });
 };
+// Dias SEM ponto na lista (igual "Sem ponto" do calendário): só pra quem tem ponto digital configurado, do início do ponto até ontem,
+// e só nos dias em que a escala cobra ponto (folga, férias, atestado etc. não entram). Em segundo plano, com cache, pra não pesar.
+window._pontoMapaDiasCache = window._pontoMapaDiasCache || {};
+window.pontoListaBuscarFaltas = async function(data, ctx) {
+    if (data.length >= ctx.LIM) return [];
+    const rc = await supabaseClient.from('config_ponto_whatsapp').select('colaborador_id, habilitado, data_inicio_ponto').eq('habilitado', true).not('data_inicio_ponto', 'is', null);
+    if (rc.error) return [];
+    const inicioPor = {};
+    (rc.data || []).forEach(function(c) { inicioPor[c.colaborador_id] = String(c.data_inicio_ponto).slice(0, 10); });
+    const ids = Object.keys(inicioPor); if (!ids.length) return [];
+    let qp = supabaseClient.from('perfis').select('id, nome, unidade').in('id', ids).eq('perfil', 'Colaborador').eq('status', 'Ativo');
+    if (typeof empresaSelecionadaFiltro !== 'undefined' && empresaSelecionadaFiltro !== 'Todas') qp = qp.eq('empresa', empresaSelecionadaFiltro);
+    const rp = await qp; if (rp.error) return [];
+    const semAc = function(t) { return String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().trim(); };
+    const b = semAc(ctx.busca);
+    const pessoas = (rp.data || []).filter(function(x) { return !b || semAc(x.nome).indexOf(b) >= 0; });
+    if (!pessoas.length) return [];
+
+    const ontem = new Date(ctx.hojeBR + 'T12:00:00'); ontem.setDate(ontem.getDate() - 1);
+    const ontemStr = ontem.toISOString().split('T')[0];
+    const ini = ctx.temPeriodo ? (ctx.deV || ctx.ateV) : ctx.dataMin;
+    let fim = ctx.temPeriodo ? (ctx.ateV || ctx.deV) : ontemStr;
+    if (fim > ontemStr) fim = ontemStr;
+    if (!ini || ini > fim) return [];
+
+    const meses = []; { const c = new Date(ini.slice(0, 7) + '-01T12:00:00'); const f = fim.slice(0, 7);
+        while (c.toISOString().slice(0, 7) <= f) { meses.push(c.toISOString().slice(0, 7)); c.setMonth(c.getMonth() + 1); } }
+    const tarefas = []; pessoas.forEach(function(pe) { meses.forEach(function(m) { tarefas.push({ pe: pe, m: m }); }); });
+    const mapas = {};
+    let pos = 0;
+    const trabalhador = async function() {
+        while (pos < tarefas.length) {
+            const t = tarefas[pos++];
+            const chave = t.pe.id + '|' + t.m;
+            const c = window._pontoMapaDiasCache[chave];
+            if (c && (Date.now() - c.em) < 120000) { mapas[chave] = c.dias; continue; }
+            const r = await window.gerarMapaDiasColaboradorPonto(t.pe.id, t.m);
+            mapas[chave] = r && r.dias ? r.dias : {};
+            if (Object.keys(mapas[chave]).length) window._pontoMapaDiasCache[chave] = { em: Date.now(), dias: mapas[chave] };
+        }
+    };
+    await Promise.all([trabalhador(), trabalhador(), trabalhador(), trabalhador()]);
+
+    const tem = new Set(data.map(function(x) { return x.colaborador_id + '|' + String(x.data).slice(0, 10); }));
+    window._pontoListaFaltaItens = {};
+    const out = [];
+    pessoas.forEach(function(pe) {
+        const inicioP = inicioPor[pe.id];
+        for (let d = new Date(ini + 'T12:00:00'); d.toISOString().split('T')[0] <= fim; d.setDate(d.getDate() + 1)) {
+            const ds = d.toISOString().split('T')[0];
+            if (ds < inicioP || tem.has(pe.id + '|' + ds)) continue;
+            const mapa = mapas[pe.id + '|' + ds.slice(0, 7)] || {};
+            if (!Object.keys(mapa).length) continue; // sem escala calculada: não chuto falta
+            const dia = mapa[ds];
+            if (!dia) continue;
+            if (dia.sigla && window.SIGLAS_SEM_COBRANCA_PONTO && window.SIGLAS_SEM_COBRANCA_PONTO.has(dia.sigla)) continue;
+            const it = { falta: true, colaborador_id: pe.id, nome: pe.nome, unidade: pe.unidade, data: ds, sigla: dia.sigla || '' };
+            window._pontoListaFaltaItens[pe.id + '|' + ds] = it;
+            out.push(it);
+        }
+    });
+    return out;
+};
+window.pontoListaLinhaFalta = function(it, idx) {
+    const dw = new Date(it.data + 'T12:00:00');
+    const nomeDia = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'][dw.getDay()];
+    const fim = (dw.getDay() === 0 || dw.getDay() === 6);
+    const iniciais = (it.nome || '?').trim().split(' ').slice(0, 2).map(function(p) { return p[0]; }).join('').toUpperCase();
+    return '<tr style="background:rgba(220,53,69,0.07); border-bottom:1px solid var(--cor-borda);">'
+        + '<td style="padding:14px 16px;"><div style="display:flex; align-items:center; gap:12px;"><div style="width:30px; height:30px; border-radius:50%; background:rgba(220,53,69,0.18); color:#ef5350; display:flex; align-items:center; justify-content:center; font-size:0.72rem; font-weight:700; flex-shrink:0;">' + iniciais + '</div><span style="font-weight:500;">' + (it.nome || '-') + '</span></div></td>'
+        + '<td style="padding:14px 16px; color:var(--cor-texto-secundario); font-size:0.88rem;">' + (it.unidade || '-') + '</td>'
+        + '<td style="text-align:center; padding:14px 16px; font-size:0.88rem;">' + dw.toLocaleDateString('pt-BR') + '<div style="font-size:0.72rem; font-weight:700; margin-top:2px; color:' + (fim ? '#ffb300' : 'var(--cor-texto-secundario)') + ';">' + nomeDia + '</div></td>'
+        + '<td colspan="4" style="text-align:center; padding:10px 12px;"><span style="display:inline-flex; align-items:center; gap:8px; color:#ef5350; font-weight:800; font-size:0.85rem; letter-spacing:.3px;"><i class="fa-regular fa-circle-xmark"></i> SEM PONTO NESTE DIA</span></td>'
+        + '<td style="text-align:center; padding:10px 12px;"><button type="button" onclick="window.pontoListaLancarFalta(\'' + it.colaborador_id + '\', \'' + it.data + '\')" style="background:rgba(255,193,7,0.12); border:1px solid rgba(255,193,7,0.5); color:#ffc107; border-radius:20px; padding:6px 12px; font-size:0.78rem; font-weight:700; cursor:pointer; white-space:nowrap;"><i class="fa-solid fa-plus"></i> Lançar ponto</button></td>'
+        + '</tr>';
+};
+// Igual ao clique no dia "Sem ponto" do calendário: cria o registro SEM horários (depois cada horário entra como correção justificada).
+window.pontoListaLancarFalta = async function(idColab, dataStr) {
+    const it = (window._pontoListaFaltaItens || {})[idColab + '|' + dataStr]; if (!it) return;
+    if (await window.pontoBloquearSemConfig(idColab, dataStr)) return;
+    const dataFmt = new Date(dataStr + 'T12:00:00').toLocaleDateString('pt-BR');
+    const ok = await window.mostrarConfirmacao('Criar um registro de ponto manual pra ' + (it.nome || 'esse colaborador') + ' no dia ' + dataFmt + '? Esse registro nasce SEM horários (nada é preenchido pela jornada). Só use se o colaborador realmente trabalhou e não bateu: cada horário entra depois como correção justificada.');
+    if (!ok) return;
+    try {
+        const { data: novo, error } = await supabaseClient.from('pontos_diarios_whatsapp').insert({ colaborador_id: idColab, nome_colaborador: it.nome, unidade: it.unidade, data: dataStr }).select().single();
+        if (error) throw error;
+        window.pontoCartoesPorId = window.pontoCartoesPorId || {};
+        window.pontoCartoesPorId[novo.id] = novo;
+        window.listarBatimentosPontoWhatsapp();
+        window.abrirDetalhesPontoDia(novo.id);
+    } catch (e) {
+        mostrarAlerta('Erro ao criar o registro manual: ' + e.message, 'erro');
+    }
+};
+
 window.pontoListaFiltrar = function(imediato) {
     clearTimeout(window._pontoListaT);
     window._pontoListaT = setTimeout(function() { window.listarBatimentosPontoWhatsapp(); }, imediato ? 0 : 350);
@@ -121851,12 +121946,32 @@ window.listarBatimentosPontoWhatsapp = async function() {
 
         (data || []).forEach(function(b) { window.pontoCartoesPorId[b.id] = b; });
 
+        const tokLista = window._pontoListaTok = (window._pontoListaTok || 0) + 1;
+        const ctxFaltas = { busca: busca, deV: deV, ateV: ateV, temPeriodo: temPeriodo, dataMin: dataMin, hojeBR: hojeBR, LIM: LIM, dias: est.dias };
+        const iniciarFaltas = function() {
+            window.pontoListaBuscarFaltas(data || [], ctxFaltas).then(function(faltas) {
+                if (tokLista !== window._pontoListaTok || !faltas || !faltas.length) return;
+                const todos = (data || []).map(function(b) { return { b: b }; }).concat(faltas);
+                todos.sort(function(x, y) {
+                    const dx = x.falta ? x.data : String((x.b && x.b.data) || '').slice(0, 10), dy = y.falta ? y.data : String((y.b && y.b.data) || '').slice(0, 10);
+                    if (dx !== dy) return dx < dy ? 1 : -1;
+                    const nx = x.falta ? x.nome : ((x.b && x.b.nome_colaborador) || ''), ny = y.falta ? y.nome : ((y.b && y.b.nome_colaborador) || '');
+                    return String(nx).localeCompare(String(ny), 'pt-BR');
+                });
+                if (typeof renderItens === 'function') renderItens(todos);
+                else if (cont) cont.innerHTML = todos.map(function(it, i) { return window.pontoListaLinhaFalta(it, i); }).join('');
+            }).catch(function(eF) { console.warn('Lista de ponto: não consegui marcar os dias sem ponto:', eF); });
+        };
+
         if (!data || data.length === 0) {
             if (cont) cont.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--cor-texto-secundario); padding:20px;">Nenhum ponto encontrado para esse filtro.</td></tr>';
+            iniciarFaltas();
             return;
         }
 
-        if (cont) cont.innerHTML = data.map(function(b, idx) {
+        var renderItens = function(itens) { if (!cont) return; cont.innerHTML = itens.map(function(it, idx) {
+            if (it.falta) return window.pontoListaLinhaFalta(it, idx);
+            const b = it.b;
             const dataFmt = b.data ? new Date(b.data + 'T12:00:00').toLocaleDateString('pt-BR') : '-';
             let diaSem = '', fimSem = false;
             try { if (b.data) { const dw = new Date(String(b.data).slice(0, 10) + 'T12:00:00'); diaSem = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'][dw.getDay()]; fimSem = (dw.getDay() === 0 || dw.getDay() === 6); } } catch (eDs) {}
@@ -121877,7 +121992,9 @@ window.listarBatimentosPontoWhatsapp = async function() {
                         return '<button type="button" onclick="window.abrirDetalhesPontoDia(\'' + b.id + '\')" title="' + window.pontoRotuloExtra(x.i, false) + ' (depois das 4 marcações do dia)" style="background:rgba(171,71,188,0.14); border:1px solid rgba(171,71,188,0.45); cursor:pointer; color:#ce93d8; font-weight:600; padding:5px 12px; border-radius:20px; font-size:0.84rem;">' + window.pontoRotuloExtra(x.i, true) + ' ' + new Date(x.hora).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }) + (x.corrigida ? ' ✎' : '') + '</button>';
                     }).join('') || '<span style="color:var(--cor-texto-secundario); font-size:0.84rem;">—</span>') + '</div></td>'
                 + '</tr>';
-        }).join('');
+        }).join(''); };
+        renderItens(data.map(function(b) { return { b: b }; }));
+        iniciarFaltas();
     } catch (e) {
         if (cont) cont.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--cor-perigo); padding:20px;">Erro ao buscar: ' + e.message + '<br><small style="color:var(--cor-texto-secundario);">Se a mensagem falar em tabela inexistente, rode a PARTE 4 do SQL "clara-ponto-teste_setup.sql" (cria a tabela pontos_diarios_whatsapp).</small></td></tr>';
     }
