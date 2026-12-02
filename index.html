@@ -100543,6 +100543,47 @@ window.carregarExtratoBancoHorasAdmin = async function() {
         const hoje = new Date();
         hoje.setHours(0,0,0,0);
 
+        // 👇 NOVO (pedido 02/12/2026): colaborador com PONTO ATIVO no sistema não funciona mais pelo lançamento do
+        // gestor — a partir da "Data que começou a bater ponto" as horas vêm do ponto (mesmo cálculo do calendário
+        // do Controle de Ponto). ANTES dessa data continua valendo o que foi lançado manualmente. Se qualquer parte
+        // disso falhar, o Extrato segue exatamente como antes (só com os lançamentos).
+        const pontoExtratoBH = {}; // id -> { ini: 'YYYY-MM-DD', dias: [{ds, credito, debito, fechado}] }
+        try {
+            const idsPontoBH = colabs.map(c => c.id);
+            for (let i = 0; i < idsPontoBH.length; i += 100) {
+                const rCfgP = await supabaseClient.from('config_ponto_whatsapp').select('colaborador_id, habilitado, data_inicio_ponto').in('colaborador_id', idsPontoBH.slice(i, i + 100));
+                (rCfgP.data || []).forEach(x => { if (x.habilitado === true && x.data_inicio_ponto) pontoExtratoBH[x.colaborador_id] = { ini: String(x.data_inicio_ponto).slice(0, 10), dias: [] }; });
+            }
+            const hojeStrBH = window.dataSPPontoWhatsapp(new Date().toISOString());
+            const colabsComPontoBH = colabs.filter(c => pontoExtratoBH[c.id] && (configsBancoHorasGlobais.find(cfg => cfg.unidade === c.unidade) || { usa_banco: true }).usa_banco);
+            const calcPontoColabBH = async function(c) {
+                const info = pontoExtratoBH[c.id];
+                let de = (periodoBHIni && periodoBHIni > info.ini) ? periodoBHIni : info.ini;
+                let ate = (periodoBHFim && periodoBHFim < hojeStrBH) ? periodoBHFim : hojeStrBH;
+                if (de > ate) return;
+                let ano = parseInt(de.slice(0, 4), 10), mes = parseInt(de.slice(5, 7), 10) - 1;
+                const anoFim = parseInt(ate.slice(0, 4), 10), mesFim = parseInt(ate.slice(5, 7), 10) - 1;
+                let guarda = 0;
+                while ((ano < anoFim || (ano === anoFim && mes <= mesFim)) && guarda++ < 60) {
+                    const r = await window.calcularSaldoPontoMes(c.id, ano, mes, c.unidade);
+                    const prefixo = ano + '-' + String(mes + 1).padStart(2, '0');
+                    Object.keys(r.dias || {}).forEach(ds => {
+                        if (ds.slice(0, 7) !== prefixo || ds < info.ini || ds < de || ds > ate) return;
+                        const d = r.dias[ds];
+                        if ((d.credito || 0) > 0 || (d.debito || 0) > 0) info.dias.push({ ds: ds, credito: d.credito || 0, debito: d.debito || 0, fechado: !!d.fechado });
+                    });
+                    mes++; if (mes > 11) { mes = 0; ano++; }
+                }
+            };
+            // poucos por vez, pra não sobrecarregar o banco quando muita gente bater ponto
+            for (let i = 0; i < colabsComPontoBH.length; i += 4) {
+                await Promise.all(colabsComPontoBH.slice(i, i + 4).map(c => calcPontoColabBH(c).catch(e => { console.warn('Ponto no extrato BH indisponível para', c.nome, e); delete pontoExtratoBH[c.id]; })));
+            }
+        } catch (ePontoBH) {
+            console.warn('Horas do ponto no Extrato indisponíveis — seguindo só com os lançamentos:', ePontoBH);
+            Object.keys(pontoExtratoBH).forEach(k => delete pontoExtratoBH[k]);
+        }
+
         let procExtratoBH = 0;
         for (const c of colabs) {
             procExtratoBH++;
@@ -100627,6 +100668,18 @@ window.carregarExtratoBancoHorasAdmin = async function() {
                     }
                 }
             });
+
+            // 👇 NOVO: colaborador com ponto ativo — descarta o lançamento manual DA DATA DE INÍCIO EM DIANTE
+            // (agora vem do ponto) e coloca no lugar as horas apuradas pelo ponto, dia a dia.
+            const infoPontoBH = pontoExtratoBH[c.id];
+            if (infoPontoBH) {
+                for (let k = listCreditos.length - 1; k >= 0; k--) if (listCreditos[k].data >= infoPontoBH.ini) listCreditos.splice(k, 1);
+                for (let k = listDebitos.length - 1; k >= 0; k--) if (listDebitos[k].data >= infoPontoBH.ini) listDebitos.splice(k, 1);
+                infoPontoBH.dias.forEach(d => {
+                    if (d.credito > 0) listCreditos.push({ sigla: 'PONTO', data: d.ds, minutos: d.credito, minutosOriginais: d.credito, obs: 'Horas a mais apuradas pelo ponto batido no sistema.', zerado: d.fechado, _origemZeragem: null, _regId: null });
+                    if (d.debito > 0) listDebitos.push({ data: d.ds, minutos: d.debito, minutosOriginais: d.debito, motivo: 'Ponto: horas faltantes', obs: 'Apurado pelo ponto batido no sistema.', zerado: d.fechado, _origemZeragem: null, _regId: null });
+                });
+            }
 
             // 👇 NOVO (Zerar Banco de Horas do Período): lançamentos já marcados como "zerados"
             // (zerado_bh = true, por um "Zerar Banco de Horas do Período" anterior) continuam
@@ -124262,14 +124315,14 @@ window.fmtSaldoPonto = function(min) {
     const a = Math.abs(min);
     return (min > 0 ? '+' : (min < 0 ? '-' : '')) + String(Math.floor(a / 60)).padStart(2, '0') + ':' + String(a % 60).padStart(2, '0');
 };
-window.calcularSaldoPontoMes = async function(colabId, ano, mes) {
+window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
     const res = { dias: {}, creditoMes: 0, debitoMes: 0, saldoAtual: 0, fechamentosNoMes: [], semInicio: false };
     try {
         const pad = function(n) { return String(n).padStart(2, '0'); };
         const iniMes = ano + '-' + pad(mes + 1) + '-01';
         const fimMes = ano + '-' + pad(mes + 1) + '-' + pad(new Date(ano, mes + 1, 0).getDate());
         const colab = (window.pontoColabsGlobais || []).find(function(x) { return x.id === colabId; });
-        const unidade = colab ? colab.unidade : null;
+        const unidade = colab ? colab.unidade : (unidadeOpt || null);
         const [perfil, rCfg, rFech] = await Promise.all([
             window.obterPerfilPontoCache(colabId),
             supabaseClient.from('config_ponto_whatsapp').select('data_inicio_ponto, habilitado').eq('colaborador_id', colabId).maybeSingle(),
