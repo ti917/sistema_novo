@@ -7589,6 +7589,9 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
                         <option value="ocorrencias">Ocorrências</option>
                         <option value="pendencias_admin">Pendências pro Admin</option>
                     </optgroup>
+                    <optgroup label="Desligamentos (Excel)">
+                        <option value="desligamentos_excel">Desligamentos — Histórico completo com status (Excel)</option>
+                    </optgroup>
                     <optgroup label="Cadastros">
                         <option value="colaboradores">Colaboradores</option>
                         <option value="unidades">Unidades</option>
@@ -125894,12 +125897,13 @@ window.aoMudarTipoRelatorio = function() {
     const linhaTurno = document.getElementById('rel-linha-turno');
     if (linhaTurno) linhaTurno.classList.toggle('hidden', tipo !== 'escalas');
     const mensal = (tipo === 'relatorio_mensal');
+    const deslig = (tipo === 'desligamentos_excel');
     const btn = document.getElementById('btn-gerar-relatorio');
-    if (btn) btn.innerHTML = mensal ? '<i class="fa-solid fa-file-excel"></i> Gerar Excel' : '<i class="fa-solid fa-magnifying-glass-chart"></i> Gerar Relatório';
+    if (btn) btn.innerHTML = (mensal || deslig) ? '<i class="fa-solid fa-file-excel"></i> Gerar Excel' : '<i class="fa-solid fa-magnifying-glass-chart"></i> Gerar Relatório';
     const dica = document.getElementById('rel-dica-tipo');
     if (dica) {
-        dica.style.display = mensal ? 'block' : 'none';
-        dica.innerHTML = mensal ? '<i class="fa-solid fa-circle-info" style="color:#4fc3f7;"></i> Gera um Excel com <b>todos os colaboradores ativos separados por unidade</b>, com faltas, atestados, refeição > 1h, trocas e tratativas. Use <b>Filtrar por › Unidade</b> para escolher uma ou mais unidades.' : '';
+        dica.style.display = (mensal || deslig) ? 'block' : 'none';
+        dica.innerHTML = deslig ? '<i class="fa-solid fa-circle-info" style="color:#4fc3f7;"></i> Gera um Excel com <b>todos os desligamentos do sistema</b> (pendentes, aguardando diretoria/assinatura, cumprindo aviso, desligados, OBSA gerada e arquivados), cada um com a <b>situação atual</b>. O período é opcional e, se preenchido, filtra pelo <b>Último Dia</b>. Aceita <b>Filtrar por</b> unidade, empresa, cargo ou colaborador.' : (mensal ? '<i class="fa-solid fa-circle-info" style="color:#4fc3f7;"></i> Gera um Excel com <b>todos os colaboradores ativos separados por unidade</b>, com faltas, atestados, refeição > 1h, trocas e tratativas. Use <b>Filtrar por › Unidade</b> para escolher uma ou mais unidades.' : '');
     }
     if (mensal && !document.getElementById('rel-data-ini').value) window.relPeriodoRapido('anterior');
 };
@@ -126485,6 +126489,189 @@ window.baixarPdfRelatorioAdmin = async function() {
 // por UNIDADE, com aba RESUMO por unidade. "Ponto irregular" e "Atualizações" ficam em branco
 // (amarelo) para preenchimento manual. SOMENTE LEITURA: só faz SELECT, nada é gravado.
 // =========================================================================
+// =========================================================================
+// 📊 DESLIGAMENTOS — Excel com TODOS os desligamentos do sistema (pedido 03/12/2026).
+// SOMENTE LEITURA: não grava nada. Usa a mesma base e as mesmas regras de status da tela
+// "Controle de Desligamentos" (Pendências, OBSA Gerada e Arquivadas).
+// =========================================================================
+window.relSituacaoDesligamento = function(c) {
+    const resc = c.dados_rescisao || {};
+    const hoje = new Date(); hoje.setHours(0, 0, 0, 0);
+    let ate = null;
+    const m = String(resc.ultimo_dia || '').match(/(\d{2})\/(\d{2})\/(\d{4})/);
+    if (m) { ate = new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)); ate.setHours(0, 0, 0, 0); }
+    if (resc.arquivado_rh === true) return { situacao: 'Arquivada (concluída)', etapa: 'Arquivadas' };
+    const etapa = resc.obsa_gerada === true ? 'OBSA Gerada' : 'Pendências (RH)';
+    if (c.status === 'Desligado') {
+        if (ate && hoje <= ate) return { situacao: 'Cumprindo aviso', etapa };
+        return { situacao: 'Desligado', etapa };
+    }
+    if (c.status_aprovacao === 'Aguardando Aprovação Global') return { situacao: 'Aguardando aprovação do Gestor Global', etapa };
+    if (c.status_aprovacao === 'Rescisão Pendente' && typeof window.diretoriaPendente === 'function' && window.diretoriaPendente(resc)) return { situacao: 'Aguardando Diretoria', etapa };
+    if (c.status_aprovacao === 'Rescisão Pendente') return { situacao: 'Aguardando RH', etapa };
+    return { situacao: 'Aguardando assinatura', etapa };
+};
+
+window.gerarRelatorioDesligamentosExcel = async function() {
+    const area = document.getElementById('rel-resultado-area');
+    if (typeof ExcelJS === 'undefined') return mostrarAlerta('A biblioteca de Excel ainda está carregando. Aguarde alguns segundos e tente de novo.', 'aviso');
+    const ini = document.getElementById('rel-data-ini').value;
+    const fim = document.getElementById('rel-data-fim').value;
+    area.innerHTML = '<p style="text-align:center; padding:30px;"><i class="fa-solid fa-circle-notch fa-spin fa-2x" style="color:#4fc3f7;"></i><br><span style="color:var(--cor-texto-secundario);">Montando o Excel dos desligamentos...</span></p>';
+    try {
+        const buscarTodos = async (montar) => {
+            let todos = [], de = 0;
+            for (let guarda = 0; guarda < 60; guarda++) {
+                const { data, error } = await montar().range(de, de + 999);
+                if (error) throw error;
+                todos = todos.concat(data || []);
+                if (!data || data.length < 1000) break;
+                de += 1000;
+            }
+            return todos;
+        };
+        // mesma consulta da tela "Controle de Desligamentos"
+        const perfis = await buscarTodos(() => supabaseClient.from('perfis')
+            .select('id, nome, unidade, empresa, status, status_aprovacao, dados_admissao, dados_rescisao')
+            .eq('perfil', 'Colaborador')
+            .or('status.eq.Desligado,status_aprovacao.eq.Aguardando Assinatura,status_aprovacao.eq.Rescisão Pendente,status_aprovacao.eq.Aguardando Aprovação Global')
+            .order('id'));
+
+        const parseBR = (t) => { const m = String(t || '').match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)) : null; };
+        const dataHoraBR = (iso) => { if (!iso) return ''; const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); };
+        const brISO = (iso) => dataHoraBR(iso);
+
+        let linhas = perfis.filter(c => window.relColabPassaFiltro(c)).map(c => {
+            const resc = c.dados_rescisao || {}, adm = c.dados_admissao || {};
+            const st = window.relSituacaoDesligamento(c);
+            const ud = parseBR(resc.ultimo_dia);
+            return {
+                situacao: st.situacao, etapa: st.etapa,
+                nome: c.nome || '', empresa: c.empresa || '', unidade: c.unidade || '', cargo: adm.cargo || '',
+                tipo: resc.tipo || '', comunicado: resc.data_comunicado || '',
+                aviso: [resc.aviso_cumprido, (resc.opcao_aviso && resc.opcao_aviso !== 'Não se aplica') ? resc.opcao_aviso : ''].filter(Boolean).join(' — '),
+                ultimoDia: resc.ultimo_dia || '', _ud: ud, pagamento: resc.data_pagamento || '',
+                motivo: resc.motivo || '', registrado: brISO(resc.data_registro),
+                obsa: resc.obsa_gerada === true ? 'Sim' : 'Não',
+                obsaEm: resc.obsa_gerada === true ? (dataHoraBR(resc.obsa_gerada_em) + (resc.obsa_gerada_por ? ' — ' + resc.obsa_gerada_por : '')) : '',
+                concluidoPor: resc.concluido_por || '',
+                arquivadoEm: resc.arquivado_rh === true ? (dataHoraBR(resc.arquivado_em) + (resc.arquivado_por ? ' — ' + resc.arquivado_por : '')) : ''
+            };
+        });
+        // período (opcional): filtra pelo Último Dia
+        if (ini || fim) {
+            const di = ini ? new Date(ini + 'T00:00:00') : null, df = fim ? new Date(fim + 'T23:59:59') : null;
+            linhas = linhas.filter(x => x._ud && (!di || x._ud >= di) && (!df || x._ud <= df));
+        }
+        const ordem = ['Aguardando aprovação do Gestor Global', 'Aguardando Diretoria', 'Aguardando RH', 'Aguardando assinatura', 'Cumprindo aviso', 'Desligado', 'Arquivada (concluída)'];
+        linhas.sort((a, b) => (ordem.indexOf(a.situacao) - ordem.indexOf(b.situacao)) || ((b._ud ? b._ud.getTime() : 0) - (a._ud ? a._ud.getTime() : 0)) || a.nome.localeCompare(b.nome, 'pt-BR'));
+
+        if (!linhas.length) {
+            area.innerHTML = '<p style="text-align:center; padding:30px; color:var(--cor-texto-secundario);">Nenhum desligamento encontrado com esses filtros.</p>';
+            return;
+        }
+
+        const NAVY = 'FF1F3A5F', BLUE = 'FF2F6DB5', LIGHT = 'FFEAF1FA', GRID = 'FFD5DEE9';
+        const solid = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+        const fino = { style: 'thin', color: { argb: GRID } };
+        const borda = { top: fino, left: fino, bottom: fino, right: fino };
+        const FONTE = 'Arial';
+        const cores = {
+            'Aguardando aprovação do Gestor Global': ['FFC2185B', 'FFFCE4EC'], 'Aguardando Diretoria': ['FFB45309', 'FFFFF1D6'],
+            'Aguardando RH': ['FFB26A00', 'FFFFF1D6'], 'Aguardando assinatura': ['FF1F6FB2', 'FFE3F0FB'],
+            'Cumprindo aviso': ['FF6C3FB5', 'FFEFE8FA'], 'Desligado': ['FFC0392B', 'FFFDE8E6'], 'Arquivada (concluída)': ['FF2E7D32', 'FFE8F5E9']
+        };
+
+        const wb = new ExcelJS.Workbook();
+        wb.creator = 'RH Portal';
+        wb.calcProperties.fullCalcOnLoad = true;
+        const resumo = wb.addWorksheet('RESUMO', { views: [{ showGridLines: false }] });
+        const det = wb.addWorksheet('DESLIGAMENTOS', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3, showGridLines: false }] });
+
+        const heads = ['SITUAÇÃO', 'ONDE ESTÁ\n(ABA)', 'COLABORADOR', 'EMPRESA', 'UNIDADE', 'CARGO', 'TIPO DE\nDESLIGAMENTO', 'COMUNICADO', 'AVISO', 'ÚLTIMO DIA', 'PAGAMENTO\n(LIMITE)', 'OBSA\nGERADA', 'OBSA GERADA\nEM / POR', 'ARQUIVADO\nEM / POR', 'REGISTRADO EM', 'CONCLUÍDO POR', 'MOTIVO / OBS'];
+        const larg = [30, 17, 38, 24, 26, 26, 24, 14, 26, 13, 14, 9, 26, 26, 18, 22, 60];
+        larg.forEach((w, i) => { det.getColumn(i + 1).width = w; });
+        const nCol = heads.length;
+        const colLetra = n => { let s = ''; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
+        det.mergeCells(`A1:${colLetra(nCol)}1`);
+        det.getCell('A1').value = 'DESLIGAMENTOS — HISTÓRICO COMPLETO COM SITUAÇÃO ATUAL';
+        det.getCell('A1').font = { name: FONTE, size: 16, bold: true, color: { argb: 'FFFFFFFF' } };
+        det.getCell('A1').fill = solid(NAVY);
+        det.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
+        det.getRow(1).height = 34;
+        det.mergeCells(`A2:${colLetra(nCol)}2`);
+        det.getCell('A2').value = 'Gerado em ' + new Date().toLocaleDateString('pt-BR') + ' às ' + new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) + (ini || fim ? ' — filtrado pelo Último Dia' : '') + '. Situação = mesma regra da tela Controle de Desligamentos.';
+        det.getCell('A2').font = { name: FONTE, size: 9, italic: true, color: { argb: 'FF5A6B7F' } };
+        det.getCell('A2').fill = solid(LIGHT);
+        det.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' };
+        heads.forEach((h, i) => {
+            const c = det.getCell(3, i + 1);
+            c.value = h; c.font = { name: FONTE, size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+            c.fill = solid(BLUE); c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; c.border = borda;
+        });
+        det.getRow(3).height = 36;
+        const r0 = 4;
+        linhas.forEach((x, k) => {
+            const r = r0 + k;
+            const vals = [x.situacao, x.etapa, x.nome, x.empresa, x.unidade, x.cargo, x.tipo, x.comunicado, x.aviso, x.ultimoDia, x.pagamento, x.obsa, x.obsaEm, x.arquivadoEm, x.registrado, x.concluidoPor, x.motivo];
+            vals.forEach((v, i) => {
+                const c = det.getCell(r, i + 1);
+                c.value = v === '' ? null : v;
+                c.font = { name: FONTE, size: 10, bold: i === 0 || i === 2 };
+                c.alignment = { horizontal: (i === 0 || i === 2 || i === 16 || i === 8) ? 'left' : 'center', vertical: 'middle', wrapText: i === 16 || i === 12 || i === 13 };
+                c.fill = solid(k % 2 ? 'FFF6F9FD' : 'FFFFFFFF'); c.border = borda;
+            });
+            const cor = cores[x.situacao];
+            if (cor) { const cs = det.getCell(r, 1); cs.font = { name: FONTE, size: 10, bold: true, color: { argb: cor[0] } }; cs.fill = solid(cor[1]); }
+        });
+        const rl = r0 + linhas.length - 1;
+        det.autoFilter = { from: { row: 3, column: 1 }, to: { row: rl, column: nCol } };
+        det.pageSetup = { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0, printTitlesRow: '3:3' };
+
+        // ---- RESUMO ----
+        resumo.getColumn(1).width = 44; resumo.getColumn(2).width = 14;
+        resumo.mergeCells('A1:B1');
+        resumo.getCell('A1').value = 'RESUMO DOS DESLIGAMENTOS';
+        resumo.getCell('A1').font = { name: FONTE, size: 15, bold: true, color: { argb: 'FFFFFFFF' } };
+        resumo.getCell('A1').fill = solid(NAVY); resumo.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
+        resumo.getRow(1).height = 32;
+        ['SITUAÇÃO', 'QUANTIDADE'].forEach((h, i) => {
+            const c = resumo.getCell(2, i + 1); c.value = h;
+            c.font = { name: FONTE, bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = solid(BLUE); c.border = borda; c.alignment = { horizontal: 'center' };
+        });
+        const rng = `DESLIGAMENTOS!$A$${r0}:$A$${rl}`;
+        ordem.forEach((sit, i) => {
+            const r = 3 + i, n = linhas.filter(x => x.situacao === sit).length;
+            const a = resumo.getCell(r, 1), b = resumo.getCell(r, 2);
+            a.value = sit; b.value = { formula: `COUNTIF(${rng},A${r})`, result: n };
+            const cor = cores[sit];
+            a.font = { name: FONTE, bold: true, color: { argb: cor[0] } }; a.fill = solid(cor[1]);
+            b.font = { name: FONTE, bold: true }; b.alignment = { horizontal: 'center' };
+            a.border = borda; b.border = borda;
+        });
+        const rt = 3 + ordem.length;
+        resumo.getCell(rt, 1).value = 'TOTAL';
+        resumo.getCell(rt, 2).value = { formula: `SUM(B3:B${rt - 1})`, result: linhas.length };
+        [1, 2].forEach(i => { const c = resumo.getCell(rt, i); c.font = { name: FONTE, bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = solid(NAVY); c.border = borda; if (i === 2) c.alignment = { horizontal: 'center' }; });
+
+        const buffer = await wb.xlsx.writeBuffer();
+        const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const link = document.createElement('a');
+        const hojeStr = new Date().toISOString().substring(0, 10);
+        link.href = URL.createObjectURL(blob);
+        link.download = `Desligamentos_${hojeStr}.xlsx`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+
+        area.innerHTML = `<div style="text-align:center; padding:30px;"><i class="fa-solid fa-circle-check fa-2x" style="color:#28a745;"></i>
+            <p style="margin:12px 0 4px; font-weight:bold;">Relatório de Desligamentos gerado</p>
+            <p style="color:var(--cor-texto-secundario); font-size:0.85rem; margin:0;">${linhas.length} desligamento(s). O download começou automaticamente.</p></div>`;
+    } catch (err) {
+        console.error('Relatório de Desligamentos:', err);
+        area.innerHTML = `<p style="text-align:center; color:#dc3545; padding:30px;">Não foi possível gerar o relatório de desligamentos: ${(err && err.message) || err}</p>`;
+    }
+};
+
 window.gerarRelatorioMensalExcel = async function() {
     const area = document.getElementById('rel-resultado-area');
     const ini = document.getElementById('rel-data-ini').value;
@@ -126770,6 +126957,7 @@ window.gerarRelatorioAdmin = async function() {
     const tipo = document.getElementById('rel-tipo').value;
     if (!tipo) return mostrarAlerta('Selecione o tipo de relatório!', 'aviso');
     if (tipo === 'relatorio_mensal') return window.gerarRelatorioMensalExcel();
+    if (tipo === 'desligamentos_excel') return window.gerarRelatorioDesligamentosExcel();
 
     const area = document.getElementById('rel-resultado-area');
     area.innerHTML = '<p style="text-align:center; padding:30px;"><i class="fa-solid fa-circle-notch fa-spin fa-2x" style="color:#4fc3f7;"></i></p>';
