@@ -123057,6 +123057,93 @@ window.pontoEdicaoInline = async function(idCartao) {
     const vazia = campos.find(function(c) { return !document.getElementById('aj-' + c[0]).value; });
     const foco = document.getElementById('aj-' + (vazia ? vazia[0] : 'entrada')); if (foco) setTimeout(function() { try { foco.focus(); } catch (e) {} }, 60);
     const motivoEl = document.getElementById('aj-motivo'); if (motivoEl && motivoEl.scrollIntoView) { /* mantém a tela onde está */ }
+    try { window._ajPreencherDaJustificativa(b); } catch (eJust) { console.warn('Preenchimento pela justificativa:', eJust); }
+};
+
+// ===== Justificativa do colaborador ↔ Ajustar ponto (pedido 03/12/2026) =====
+// Só "Esquecimento / Falha" ainda PENDENTE de análise. Os horários que o colaborador informou entram nas linhas do Ajustar ponto
+// (mesma regra do "Adicionar ponto pendente": as batidas seguintes descem), marcados como INFORMADO. Nada é gravado até o RH clicar em "Salvar ajuste".
+window._ajJustificativaPendenteDoDia = async function(b) {
+    const { data, error } = await supabaseClient.from('ocorrencias_ponto').select('*').eq('colaborador_id', b.colaborador_id).eq('data_falha', b.data).eq('status', 'Pendente');
+    if (error) throw error;
+    const lista = (data || []).filter(function(o) {
+        const mt = String(o.justificativa || '').match(/\[TIPO_OFICIAL:([^\]]+)\]/);
+        return !mt || mt[1].trim() === 'Esquecimento';
+    });
+    lista.sort(function(x, y) { return String(y.criado_em || y.created_at || '').localeCompare(String(x.criado_em || x.created_at || '')); });
+    return lista;
+};
+window._ajPreencherDaJustificativa = async function(b) {
+    const lista = await window._ajJustificativaPendenteDoDia(b);
+    const chaves = ['entrada', 'ida_refeicao', 'volta_refeicao', 'saida'];
+    const hhmm = function(v) { const t = String(v || '').trim(); return /^\d{2}:\d{2}/.test(t) ? t.slice(0, 5) : ''; };
+    const oc = lista.find(function(o) { return chaves.some(function(k) { return hhmm(o[k]); }); });
+    if (!oc || window._ajInlineB !== b) return;
+    const els = chaves.map(function(k) { return document.getElementById('aj-' + k); });
+    if (els.some(function(e) { return !e; })) return;
+    if (els.some(function(e) { return (e.value || '') !== (e.getAttribute('data-inicial') || ''); })) return; // o RH já mexeu: não atropela
+    const atuais = els.map(function(e) { return e.getAttribute('data-inicial') || ''; });
+    const inf = chaves.map(function(k) { return hhmm(oc[k]); });
+    // o que já está batido igual ao informado não precisa entrar de novo
+    const sel = []; inf.forEach(function(v, i) { if (v && atuais[i] !== v) sel.push(i); });
+    const nomes = { entrada: 'Entrada', ida_refeicao: 'Ida para refeição', volta_refeicao: 'Volta da refeição', saida: 'Saída' };
+    const quando = (oc.criado_em || oc.created_at) ? new Date(oc.criado_em || oc.created_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '';
+    const aviso = function(cor, txt) {
+        const ref = document.getElementById('aj-ref-jornada'); if (!ref) return;
+        const ant = document.getElementById('aj-aviso-just'); if (ant) ant.remove();
+        ref.insertAdjacentHTML('afterend', '<div id="aj-aviso-just" style="margin-bottom:12px; padding:10px 14px; border-radius:12px; border:1px solid ' + cor + '; background:rgba(255,255,255,0.04); font-size:0.78rem;">' + txt + '</div>');
+    };
+    const resumo = chaves.map(function(k, i) { return inf[i] ? nomes[k] + ' <b>' + inf[i] + '</b>' : ''; }).filter(Boolean).join(' · ');
+    if (!sel.length) { aviso('rgba(79,195,247,0.5)', '<i class="fa-solid fa-file-signature" style="color:#4fc3f7;"></i> O colaborador informou na justificativa: ' + resumo + ' — já está igual ao ponto do dia.'); return; }
+    const fila = []; atuais.forEach(function(v, j) { if (v) fila.push(j); });
+    if (fila.length + sel.length > 4) { aviso('#ffc107', '<i class="fa-solid fa-triangle-exclamation" style="color:#ffc107;"></i> O colaborador informou na justificativa: ' + resumo + '. Não preenchi sozinho porque o dia ficaria com mais de 4 batidas — confira e lance manualmente.'); return; }
+    const novo = ['', '', '', ''], origemDe = [null, null, null, null]; let q = 0;
+    for (let pos = 0; pos < 4; pos++) {
+        if (sel.indexOf(pos) >= 0) novo[pos] = inf[pos];
+        else if (q < fila.length) { origemDe[pos] = fila[q]; novo[pos] = atuais[fila[q]]; q++; }
+    }
+    chaves.forEach(function(c, i) {
+        const el = els[i]; el.value = novo[i] || '';
+        const tag = document.getElementById('aj-tag-' + c);
+        if ((novo[i] || '') === (atuais[i] || '')) return;
+        if (sel.indexOf(i) >= 0) { if (tag) tag.textContent = 'INFORMADO PELO COLABORADOR'; }
+        else { window._ajusteDiaMov[c] = true; if (tag) tag.textContent = 'MOVIDO'; }
+    });
+    window._ajusteDiaMovReal = {}; window._ajusteDiaOrigMovida = {};
+    for (let pos = 0; pos < 4; pos++) {
+        const j = origemDe[pos]; if (j === null || j === pos) continue;
+        const real = !window.pontoCorrecaoDoCampo(b, chaves[j]) && !!b[chaves[j] + '_hora'];
+        if (real) window._ajusteDiaMovReal[chaves[pos]] = { de: chaves[j], iso: window.pontoHoraEfetiva(b, chaves[j]) };
+    }
+    sel.forEach(function(k) { if (atuais[k] && !window.pontoCorrecaoDoCampo(b, chaves[k]) && b[chaves[k] + '_hora']) window._ajusteDiaOrigMovida[chaves[k]] = true; });
+    aviso('#25D366', '<i class="fa-solid fa-wand-magic-sparkles" style="color:#25D366;"></i> <b>Preenchido com o que o colaborador informou na justificativa</b>' + (quando ? ' (enviada em ' + quando + ')' : '') + ': ' + resumo + '. Confira as linhas, edite se precisar e clique em <b>Salvar ajuste</b> — só então vale.');
+    try { await window.pontoMotivosPreencher(); const selMot = document.getElementById('aj-motivo-sel'); if (selMot && !selMot.value && Array.prototype.some.call(selMot.options, function(o) { return o.value === 'Ajuste de ponto'; })) { selMot.value = 'Ajuste de ponto'; window.pontoMotivoMudou(); } } catch (eM) {}
+    const det = document.getElementById('aj-motivo'); if (det && !det.value) det.value = 'Conforme justificativa enviada pelo colaborador' + (quando ? ' em ' + quando : '');
+    window._ajInlineDicas();
+};
+// Depois do PRIMEIRO "Salvar ajuste": a justificativa pendente do dia vira Concluída (arquivada) e Lida, e o colaborador recebe o aviso
+// (mesmo comportamento do botão "Arquivar"). Se já estava Concluída/Devolvida, não mexe em nada — salvar de novo não muda status.
+window._ajConcluirJustificativaDoDia = async function(b) {
+    let lista = [];
+    try { lista = await window._ajJustificativaPendenteDoDia(b); } catch (e) { console.warn('Justificativa do dia:', e); return; }
+    if (!lista.length) return;
+    const autor = (typeof usuarioAtual !== 'undefined' && usuarioAtual && usuarioAtual.nome) || 'RH';
+    for (let i = 0; i < lista.length; i++) {
+        const oc = lista[i];
+        try {
+            const { error } = await supabaseClient.from('ocorrencias_ponto').update({ status: 'Concluído', concluido_por: autor }).eq('id', oc.id).eq('status', 'Pendente');
+            if (error) throw error;
+            try { await supabaseClient.from('notificacoes').update({ lida: true, lida_por: autor }).eq('referencia_id', oc.id).in('tipo', ['Ocorrencia_Ponto_Admin', 'Ocorrencia_Ponto']); } catch (eN) { console.warn('Marcar como lida:', eN); }
+            try {
+                const { data: pc } = await supabaseClient.from('perfis').select('dados_admissao, nome').eq('id', b.colaborador_id).single();
+                const tel = pc && pc.dados_admissao && pc.dados_admissao.telefone;
+                const nomeC = (oc.nome || b.nome_colaborador || (pc && pc.nome) || '').toString();
+                const ds = String(b.data).slice(0, 10).split('-').reverse().join('/');
+                if (tel && typeof enviarMensagemGraphAPI === 'function') await enviarMensagemGraphAPI(tel, 'justificativa_aprovada', [nomeC.split(' ')[0], ds], null, null);
+            } catch (eZap) { console.warn('WhatsApp de confirmação não enviado:', eZap); }
+        } catch (e) { console.warn('Não concluiu a justificativa:', e); }
+    }
+    try { if (typeof carregarJustificativasZap === 'function') carregarJustificativasZap(true); } catch (e2) {}
 };
 // ===== Motivos do ajuste de ponto (lista que o RH pode aumentar) — guardados em config_sistema (chave 'motivos_ajuste_ponto') =====
 window.PONTO_MOTIVOS_PADRAO = ['Ajuste de ponto', 'Hora extra', 'Compensação de horas', 'Falta injustificada'];
@@ -123545,6 +123632,7 @@ window.salvarAjusteDia = async function(idCartao) {
         await window.aplicarPatchPontoDiario(b.id, patch);
         Object.assign(b, patch);
         window.pontoCartoesPorId[idCartao] = b;
+        try { await window._ajConcluirJustificativaDoDia(b); } catch (eC) { console.warn('Concluir justificativa:', eC); }
         const m = document.getElementById('modal-ajuste-dia'); if (m) m.remove();
         mostrarAlerta('Ajuste registrado (' + mudou + ' horário' + (mudou > 1 ? 's' : '') + '). Os originais foram preservados.', 'sucesso');
         window.carregarCalendarioPontoWhatsapp();
