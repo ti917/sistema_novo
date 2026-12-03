@@ -20300,6 +20300,11 @@ window.exportarPDFBI = function() {
 // =========================================================================
 let todosProcessosRescisoriosGlobais = [];
 
+window._processoFinalDispensado = function(c) {
+    const r = (c && c.dados_rescisao && typeof c.dados_rescisao === 'object') ? c.dados_rescisao : {};
+    return r.arquivado_sem_processo_final === true || r.desativacao_pj === true || r.tipo === 'Desligamento PJ / Sócio';
+};
+
 // ADMIN: Carrega os Desligados e prepara a tela
 window.carregarProcessosRescisoriosAdmin = async function() {
     const container = document.getElementById('lista-processo-resc-container-admin');
@@ -20317,7 +20322,10 @@ window.carregarProcessosRescisoriosAdmin = async function() {
         return;
     }
 
-    todosProcessosRescisoriosGlobais = data || [];
+    // Quem pode arquivar sem o Processo Final (lista em Aprovadores da Diretoria) — precisa estar carregada para o botão aparecer
+    try { await window.carregarAprovadoresDiretoria(); } catch (eAp) {}
+    // Quem já foi arquivado direto (sem Processo Final) ou é PJ / Sócio não fica mais nesta cobrança
+    todosProcessosRescisoriosGlobais = (data || []).filter(c => !window._processoFinalDispensado(c));
     filtrarProcessosRescAdmin();
 };
 
@@ -20476,6 +20484,9 @@ window.filtrarProcessosRescAdmin = function() {
             `;
         }
 
+        // Botão só para quem está na lista "arquivar sem Processo Final" (Aprovadores da Diretoria); o Gestor nunca vê
+        const btnArquivarSemProcesso = (window.podeArquivarSemProcessoFinal())
+            ? `<button type="button" class="btn-secondary" style="padding: 6px 12px; font-size: 0.75rem; border-radius: 6px; border-color: #ff7043; color: #ff7043; font-weight: bold;" onclick="arquivarSemProcessoFinal('${c.id}')" title="Para quando o colaborador não vai assinar (ex.: Rescisão Indireta): tira daqui e manda direto para Arquivadas"><i class="fa-solid fa-box-archive"></i> Arquivar sem Processo Final</button>` : '';
         container.innerHTML += `
             <div class="admissao-card" id="card-processo-resc-${c.id}" style="border-left: 4px solid ${corStatus}; flex-direction: column; align-items: stretch; padding: 15px;">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 15px; flex-wrap: wrap; gap: 10px;">
@@ -20492,9 +20503,39 @@ window.filtrarProcessosRescAdmin = function() {
                 <div style="display: flex; justify-content: flex-end;">
                     ${acoesHtml}
                 </div>
+                ${btnArquivarSemProcesso ? `<div style="display: flex; justify-content: flex-end; margin-top: 10px;">${btnArquivarSemProcesso}</div>` : ''}
             </div>
         `;
     });
+};
+
+// 03/12/2026: arquiva a rescisão direto, sem o Processo Rescisório Final (colaborador que não assina, ex.: Rescisão Indireta).
+// Só quem está na lista de Aprovadores da Diretoria. Não apaga nada: marca arquivado_rh + registra quem/quando/motivo.
+window.arquivarSemProcessoFinal = async function(idColab) {
+    try { await window.carregarAprovadoresDiretoria(true); } catch (e) {}
+    if (!window.podeArquivarSemProcessoFinal()) return mostrarAlerta('Só os Admins escolhidos em <b>Aprovadores da Diretoria</b> podem arquivar sem o Processo Rescisório Final.', 'aviso');
+    const { data: perfil, error: eLer } = await supabaseClient.from('perfis').select('id, nome, dados_rescisao').eq('id', idColab).single();
+    if (eLer || !perfil) return mostrarAlerta('Não consegui abrir este processo. Atualize a tela e tente de novo.', 'erro');
+    const resc0 = perfil.dados_rescisao || {};
+    if (resc0.arquivado_rh === true) return mostrarAlerta('Este desligamento já está arquivado.', 'aviso');
+    const ok = await mostrarConfirmacao(`Arquivar <b>${perfil.nome}</b> <b>sem</b> o Processo Rescisório Final?<br><br>Use quando o colaborador <b>não vai assinar</b> (ex.: Rescisão Indireta). O processo sai daqui, o Gestor deixa de ser cobrado e o desligamento vai para <b>Arquivadas</b>. Nada é apagado e fica registrado quem arquivou.`, 'Arquivar sem Processo Final');
+    if (!ok) return;
+    try {
+        const resc = Object.assign({}, resc0, {
+            arquivado_rh: true, arquivado_em: new Date().toISOString(), arquivado_por: (usuarioAtual && usuarioAtual.nome) || 'Admin',
+            arquivado_sem_processo_final: true,
+            arquivado_sem_processo_motivo: 'Arquivado sem Processo Rescisório Final (colaborador não assina' + (resc0.tipo ? ' — ' + resc0.tipo : '') + ')'
+        });
+        const { error } = await supabaseClient.from('perfis').update({ dados_rescisao: resc }).eq('id', idColab);
+        if (error) throw error;
+        // para de cobrar: marca como lidos os avisos do Processo Final desta pessoa (não apaga)
+        try { await supabaseClient.from('notificacoes').update({ lida: true }).eq('referencia_id', idColab).in('tipo', ['TRCT_Admin', 'TRCT_Gestor']); } catch (eN) { console.warn('avisos TRCT:', eN); }
+        mostrarAlerta('Arquivado! O desligamento foi para a aba Arquivadas.', 'sucesso');
+        try { await window.carregarProcessosRescisoriosAdmin(); } catch (eR) {}
+        try { if (typeof carregarRescisoesParaAdmin === 'function') carregarRescisoesParaAdmin(); } catch (eR2) {}
+    } catch (e) {
+        mostrarAlerta('Erro ao arquivar: ' + (e.message || e), 'erro');
+    }
 };
 
 // 🔧 NOVO: joga o Admin direto pro card do processo rescisório dessa pessoa
@@ -20591,6 +20632,7 @@ window.carregarProcessosRescisoriosGestor = async function() {
     // Esconde a própria rescisão de quem está logado (mesma regra: id igual OU nome batendo com Encarregado),
     // exceto se já foi aprovada pelo Gestor de Visão Global — nesse caso ele já pode acompanhar normalmente.
     todosProcessosRescisoriosGlobais = Array.from(mapaFinalProc.values()).filter(c => {
+        if (window._processoFinalDispensado(c)) return false;
         const ehProprio = (c.id === usuarioAtual.id) || ehColaboradorDoProprioGestor(c, usuarioAtual);
         if (!ehProprio) return true;
         const resc = c.dados_rescisao || {};
@@ -94828,7 +94870,7 @@ window._agAssinar = async function(id) {
 // ========================================================
 window.carregarAprovadoresDiretoria = async function(forcar) {
     if (!forcar && window._aprovDirCfg && (Date.now() - (window._aprovDirTs || 0)) < 20000) return window._aprovDirCfg;
-    const cfg = { rescisao: [], ferias: [], sem_diretoria: [], avaliacao_gestor: [], ver_rescisao_vinculado_admin: [], liberacao_gestor: [] };
+    const cfg = { rescisao: [], ferias: [], sem_diretoria: [], avaliacao_gestor: [], ver_rescisao_vinculado_admin: [], liberacao_gestor: [], arquivar_sem_processo: [] };
     try {
         const { data } = await supabaseClient.from('config_sistema').select('valor').eq('chave', 'aprovadores_diretoria').maybeSingle();
         if (data && data.valor) {
@@ -94838,6 +94880,7 @@ window.carregarAprovadoresDiretoria = async function(forcar) {
             cfg.sem_diretoria = Array.isArray(j.sem_diretoria) ? j.sem_diretoria : [];   // 13/11/2026: Admins que lançam sem passar pela Diretoria
             cfg.ver_rescisao_vinculado_admin = Array.isArray(j.ver_rescisao_vinculado_admin) ? j.ver_rescisao_vinculado_admin : [];   // 26/11/2026: Admins que podem ver rescisão de colaborador vinculado a Admin
             cfg.liberacao_gestor = Array.isArray(j.liberacao_gestor) ? j.liberacao_gestor : [];   // 01/12/2026: quem aprova os pedidos de liberação dos gestores (contrato, prorrogação, experiência, desempenho)
+            cfg.arquivar_sem_processo = Array.isArray(j.arquivar_sem_processo) ? j.arquivar_sem_processo : [];   // 03/12/2026: Admins que podem arquivar uma rescisão direto, sem o Processo Rescisório Final (ex.: Rescisão Indireta, o colaborador não assina)
             cfg.avaliacao_gestor = Array.isArray(j.avaliacao_gestor) ? j.avaliacao_gestor : [];   // 19/11/2026: Admins que avaliam os Gestores (experiência e desempenho)
         }
     } catch (e) { console.warn('Aprovadores da Diretoria: falha ao ler config', e); }
@@ -94859,6 +94902,14 @@ window.podeDecidirLiberacaoGestor = function() {
         if (usuarioAtual.perfil === 'Super Admin') return true;
         return c.liberacao_gestor.includes(usuarioAtual.id);
     } catch (e) { return true; }
+};
+window.podeArquivarSemProcessoFinal = function() {
+    try {
+        const c = window._aprovDirCfg;
+        if (typeof usuarioAtual === 'undefined' || !usuarioAtual) return false;
+        if (usuarioAtual.perfil !== 'Admin' && usuarioAtual.perfil !== 'Super Admin') return false;
+        return !!(c && Array.isArray(c.arquivar_sem_processo) && c.arquivar_sem_processo.includes(usuarioAtual.id));
+    } catch (e) { return false; }
 };
 window._avisoSoDiretoriaLiberacao = function() {
     mostrarAlerta('Só os <b>Aprovadores da Diretoria</b> escolhidos para as liberações dos gestores podem decidir esse pedido.', 'aviso');
@@ -94919,7 +94970,7 @@ window._aprovDirDataISO = function(v) {
 };
 
 window._contarAprovDir = function() {
-    ['rescisao', 'ferias', 'sem_diretoria', 'avaliacao_gestor', 'ver_rescisao_vinculado_admin'].forEach(tipo => {
+    ['rescisao', 'ferias', 'sem_diretoria', 'avaliacao_gestor', 'ver_rescisao_vinculado_admin', 'arquivar_sem_processo'].forEach(tipo => {
         const n = document.querySelectorAll(`#modal-aprov-dir-config input[data-tipo="${tipo}"]:checked`).length;
         const el = document.getElementById('aprov-dir-cont-' + tipo);
         if (el) el.textContent = n === 0 ? 'ninguém marcado' : (n === 1 ? '1 marcado' : n + ' marcados');
@@ -95003,6 +95054,7 @@ window.abrirModalAprovadoresDiretoria = async function() {
                 ${secao('rescisao', '#ef5350', 'fa-user-slash', 'Quem aprova Rescisões', '')}
                 ${secao('ferias', '#ffd54f', 'fa-plane-departure', 'Quem aprova Férias', '')}
                 ${secao('liberacao_gestor', '#26c6da', 'fa-unlock-keyhole', 'Quem aprova as Liberações dos Gestores', 'Pedidos que o gestor manda para <b>desbloquear o sistema dele</b>: contrato de trabalho / prorrogação, avaliação de experiência e avaliação de desempenho. Quem estiver marcado é o único que vê e decide esses pedidos (o Super Admin sempre pode). Deixe tudo desmarcado para continuar como antes.')}
+                ${secao('arquivar_sem_processo', '#ff7043', 'fa-box-archive', 'Quem pode arquivar a rescisão sem o Processo Rescisório Final', 'Para casos em que o colaborador <b>não vai assinar</b> (ex.: Rescisão Indireta). Só quem estiver marcado vê o botão <b>Arquivar sem Processo Final</b> no card do Processo Rescisório Final; o Gestor nunca vê. Ninguém marcado = ninguém vê o botão.')}
                 ${secao('avaliacao_gestor', '#ab47bc', 'fa-user-tie', 'Quem avalia os Gestores', 'Quem for marcado ganha a aba <b>Avaliação de Gestores</b> (só aparece quando houver avaliação de experiência ou desempenho de gestor para fazer). O gestor nunca avalia a si mesmo nem é bloqueado por isso.')}
                 ${secao('sem_diretoria', '#28a745', 'fa-forward', 'Admins que lançam SEM passar pela Diretoria', 'Rescisão e férias lançadas por quem estiver marcado aqui vão direto para o RH. Quem não estiver marcado passa pela aprovação da Diretoria normalmente.')}
                 ${secao('ver_rescisao_vinculado_admin', '#e91e63', 'fa-user-lock', 'Quem pode ver rescisão de colaborador vinculado a um Admin', 'Quando o colaborador é o <b>Colaborador Vinculado</b> de um Admin, a rescisão fica represada até o Gestor Global aprovar e <b>some para todos os Admins</b> (inclusive o próprio vinculado), menos para quem estiver marcado aqui. O Super Admin sempre vê.')}
@@ -95017,7 +95069,7 @@ window.abrirModalAprovadoresDiretoria = async function() {
 };
 window.salvarAprovadoresDiretoria = async function() {
     const pegar = (tipo) => Array.from(document.querySelectorAll(`#modal-aprov-dir-config input[data-tipo="${tipo}"]:checked`)).map(el => el.value);
-    const valor = JSON.stringify({ rescisao: pegar('rescisao'), ferias: pegar('ferias'), sem_diretoria: pegar('sem_diretoria'), avaliacao_gestor: pegar('avaliacao_gestor'), ver_rescisao_vinculado_admin: pegar('ver_rescisao_vinculado_admin'), liberacao_gestor: pegar('liberacao_gestor') });
+    const valor = JSON.stringify({ rescisao: pegar('rescisao'), ferias: pegar('ferias'), sem_diretoria: pegar('sem_diretoria'), avaliacao_gestor: pegar('avaliacao_gestor'), ver_rescisao_vinculado_admin: pegar('ver_rescisao_vinculado_admin'), liberacao_gestor: pegar('liberacao_gestor'), arquivar_sem_processo: pegar('arquivar_sem_processo') });
     try {
         const { data: row } = await supabaseClient.from('config_sistema').select('id').eq('chave', 'aprovadores_diretoria').maybeSingle();
         const res = row
