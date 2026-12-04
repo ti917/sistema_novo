@@ -15,7 +15,9 @@ Fontes (somente leitura, exceto --sincronizar):
 Layout: https://www.gov.br/trabalho-e-emprego/.../leiaute-do-arquivo-fonte-de-dados-afd.pdf
 Premissas (o leiaute nao especifica; documentadas aqui):
   * hash SHA-256 do tipo 7 = SHA-256( campos 1 a 7 do registro, como gravados nas posicoes
-    001-073, concatenados + hash do tipo 7 anterior do arquivo, se houver ).
+    001-073, concatenados + hash do tipo 7 ANTERIOR, se houver ). A cadeia e unica e continua por NSR
+    (o primeiro tipo 7 de um periodo encadeia com o ultimo do periodo anterior), o que faz o hash do
+    comprovante ser o mesmo do AFD (parecer da advogada, 04/12/2026).
   * CRC-16/KERMIT calculado sobre o texto do registro ate antes do campo CRC.
 """
 import re, argparse, base64, datetime as dt, hashlib, json, os, subprocess, sys, tempfile, unicodedata
@@ -65,7 +67,42 @@ def com_crc(corpo):
     return corpo + crc16_kermit(corpo.encode("latin-1"))
 
 
-def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi):
+def campos7(b, cpf):
+    """Campos 1 a 7 do registro tipo 7 (posicoes 001-073), usados no hash."""
+    return (num(b["nsr"], 9) + "7" + dh(b["data_hora"]) + num(cpf, 12) + dh(b["criado_em"])
+            + COLETOR.get(b.get("origem"), "05")
+            # on-line ("0") / off-line ("1"): batida feita sem internet e enviada depois
+            # fica com o alerta 'envio_atrasado' (a Edge Function grava o horario do celular).
+            + ("1" if "envio_atrasado" in str(b.get("alerta") or "") else "0"))
+
+
+def hash_cadeia(batidas_ordenadas, perfis, hash_ant=""):
+    """Hash SHA-256 encadeado (leiaute do AFD: o hash de cada tipo 7 inclui o hash do tipo 7 ANTERIOR).
+    Cadeia unica e continua por NSR, desde a primeira batida: assim o hash do comprovante e o do AFD
+    de qualquer periodo sao o mesmo. Retorna {nsr: hash}."""
+    saida = {}
+    for b in batidas_ordenadas:
+        cpf = perfis.get(b["colaborador_id"], {}).get("cpf")
+        if not cpf:
+            raise SystemExit("batida NSR %s sem CPF do colaborador — cadeia de hash nao gerada." % b["nsr"])
+        hash_ant = hashlib.sha256((campos7(b, cpf) + hash_ant).encode("latin-1")).hexdigest()
+        saida[int(b["nsr"])] = hash_ant
+    return saida
+
+
+def hash_anterior_ao_periodo(sb, primeiro_nsr):
+    """Hash do ultimo tipo 7 ANTES do periodo (vazio se nao ha). Le so colunas necessarias, somente leitura."""
+    if primeiro_nsr is None:
+        return ""
+    antes = sb.select("ponto_batidas", "select=nsr,data_hora,criado_em,origem,alerta,colaborador_id&nsr=lt.%d&order=nsr.asc" % primeiro_nsr)
+    if not antes:
+        return ""
+    perfis = carregar_perfis(sb, [b["colaborador_id"] for b in antes])
+    h = hash_cadeia(antes, perfis)
+    return h[int(antes[-1]["nsr"])]
+
+
+def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_inicial=""):
     """emp: dict(cnpj, razao, local, cpf_resp). Retorna (texto, contagens, ultimo_nsr)."""
     cnpj = num(emp["cnpj"], 14)
     linhas = []  # (nsr, texto)
@@ -85,6 +122,11 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi):
                      + num(d.get("cpf"), 12) + alfa(d.get("nome"), 52) + alfa("", 4)
                      + num(d.get("cpf_resp") or emp.get("cpf_resp"), 11))
             linhas.append((ev["nsr"], com_crc(corpo)))
+        elif t == 4:
+            # Ajuste do relogio: data/hora antes e depois do ajuste + CPF de quem ajustou (11) + CRC.
+            corpo = (nsr + "4" + dh(d.get("antes") or ev["data_hora"]) + dh(d.get("depois") or ev["data_hora"])
+                     + num(d.get("cpf_resp") or emp.get("cpf_resp"), 11))
+            linhas.append((ev["nsr"], com_crc(corpo)))
         elif t == 6:
             corpo = nsr + "6" + dh(ev["data_hora"]) + num(d.get("codigo"), 2)
             linhas.append((ev["nsr"], corpo))
@@ -93,16 +135,12 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi):
         cont[t] += 1
 
     # tipo 7, em ordem de NSR, com o hash encadeado
-    hash_ant = ""
+    hash_ant = hash_inicial  # hash do tipo 7 imediatamente anterior ao periodo (cadeia continua)
     for b in sorted(batidas, key=lambda x: int(x["nsr"])):
         cpf = perfis.get(b["colaborador_id"], {}).get("cpf")
         if not cpf:
             raise SystemExit("batida NSR %s sem CPF do colaborador — AFD nao gerado." % b["nsr"])
-        campos = (num(b["nsr"], 9) + "7" + dh(b["data_hora"]) + num(cpf, 12) + dh(b["criado_em"])
-                  + COLETOR.get(b.get("origem"), "05")
-                  # on-line ("0") / off-line ("1"): batida feita sem internet e enviada depois
-                  # fica com o alerta 'envio_atrasado' (a Edge Function grava o horario do celular).
-                  + ("1" if "envio_atrasado" in str(b.get("alerta") or "") else "0"))
+        campos = campos7(b, cpf)
         h = hashlib.sha256((campos + hash_ant).encode("latin-1")).hexdigest()
         hash_ant = h
         linhas.append((b["nsr"], campos + h))
@@ -490,6 +528,13 @@ def sincronizar(sb, emp, perfis_ids):
         novos.append({"tipo_afd": 2, "dados": {"cpf_resp": emp["cpf_resp"], "cnpj": emp["cnpj"],
                                                "razao": emp["razao"], "local": emp.get("local", "")}})
     perfis = carregar_perfis(sb, perfis_ids)
+    # Um tipo 2 por posto (local de prestacao de servicos): o hospital/unidade onde o colaborador trabalha.
+    locais = {(e["dados"] or {}).get("local") for e in existentes if e["tipo_afd"] == 2}
+    for u in sorted({p.get("unidade") for p in perfis.values() if p.get("unidade")}):
+        if u not in locais:
+            novos.append({"tipo_afd": 2, "dados": {"cpf_resp": emp["cpf_resp"], "cnpj": emp["cnpj"],
+                                                   "razao": emp["razao"], "local": u}})
+            locais.add(u)
     for pid, p in perfis.items():
         if p["cpf"] and p["cpf"] not in cpfs5:
             novos.append({"tipo_afd": 5, "dados": {"operacao": "I", "cpf": p["cpf"], "nome": p["nome"],
@@ -544,7 +589,9 @@ def main():
     eventos = sb.select("ponto_eventos", "select=*&order=nsr.asc")
     perfis = carregar_perfis(sb, [b["colaborador_id"] for b in batidas])
     gerado = dt.datetime.now(FUSO)
-    texto, cont, _ = montar_afd(emp, eventos, batidas, perfis, a.ini, a.fim, gerado, a.inpi)
+    primeiro = min([int(b["nsr"]) for b in batidas], default=None)
+    hash_ini = hash_anterior_ao_periodo(sb, primeiro)
+    texto, cont, _ = montar_afd(emp, eventos, batidas, perfis, a.ini, a.fim, gerado, a.inpi, hash_ini)
     print("registros por tipo:", cont)
     if not a.inpi:
         print("AVISO: sem numero de registro no INPI — arquivo e um RASCUNHO, nao serve para fiscalizacao.")

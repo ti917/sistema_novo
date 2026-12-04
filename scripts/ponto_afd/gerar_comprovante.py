@@ -11,9 +11,9 @@ Campos (art. 79): titulo, NSR, nome e CNPJ do empregador, local da prestacao do 
 do estabelecimento), nome e CPF do empregado, data e hora da marcacao, numero do INPI e hash SHA-256
 da marcacao.
 
-HASH: SHA-256 dos campos NSR+tipo+data/hora+CPF+criado_em+coletor+on/off-line (os mesmos do AFD
-tipo 7), SEM o encadeamento com o registro anterior (o encadeamento do AFD depende do periodo do arquivo).
--> A CONFIRMAR com a Clarissa se o hash do comprovante deve ser esse ou o encadeado do AFD.
+HASH: o MESMO hash encadeado do registro tipo 7 do AFD (parecer da advogada, 04/12/2026): SHA-256 dos
+campos NSR+tipo+data/hora+CPF+criado_em+coletor+on/off-line + hash do tipo 7 anterior. A cadeia e unica e
+continua por NSR (gerar_afd.hash_cadeia), entao o codigo do comprovante bate com o do AFD de qualquer periodo.
 
 Uso (le do Supabase, so leitura; nao grava nada):
   SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... EMP_CNPJ=... EMP_RAZAO=... \
@@ -38,11 +38,11 @@ def _cnpj(c):
     return "%s.%s.%s/%s-%s" % (c[:2], c[2:5], c[5:8], c[8:12], c[12:]) if len(c) == 14 else (c or "-")
 
 
-def hash_marcacao(b, cpf):
-    campos = (afd.num(b["nsr"], 9) + "7" + afd.dh(b["data_hora"]) + afd.num(cpf, 12) + afd.dh(b["criado_em"])
-              + afd.COLETOR.get(b.get("origem"), "05")
-              + ("1" if "envio_atrasado" in str(b.get("alerta") or "") else "0"))
-    return hashlib.sha256(campos.encode("latin-1")).hexdigest()
+def hash_marcacao(sb, b):
+    """Hash encadeado da marcacao b (igual ao do AFD). Le as batidas com NSR ate a dela, somente leitura."""
+    ate = sb.select("ponto_batidas", "select=nsr,data_hora,criado_em,origem,alerta,colaborador_id&nsr=lte.%d&order=nsr.asc" % int(b["nsr"]))
+    perfis = afd.carregar_perfis(sb, [x["colaborador_id"] for x in ate])
+    return afd.hash_cadeia(ate, perfis)[int(b["nsr"])]
 
 
 def _quando(iso):
@@ -50,10 +50,9 @@ def _quando(iso):
     return d.strftime("%d/%m/%Y"), d.strftime("%H:%M:%S") + " (UTC-03:00)"
 
 
-def montar_pdf(caminho, b, colab, emp, inpi=""):
+def montar_pdf(caminho, b, colab, emp, inpi="", h=""):
     """b: linha de ponto_batidas; colab: dict(nome, cpf); emp: dict(cnpj, razao, local)."""
     data, hora = _quando(b["data_hora"])
-    h = hash_marcacao(b, colab["cpf"])
     rascunho = not inpi
     c = canvas.Canvas(caminho, pagesize=A5)
     W, H = A5
@@ -116,7 +115,7 @@ def main():
         raise SystemExit("colaborador sem CPF cadastrado — comprovante nao gerado.")
     os.makedirs(a.saida, exist_ok=True)
     nome = os.path.join(a.saida, "comprovante_NSR%09d%s.pdf" % (a.nsr, "" if a.inpi else "_RASCUNHO"))
-    print("hash:", montar_pdf(nome, b, colab, emp, a.inpi))
+    print("hash:", montar_pdf(nome, b, colab, emp, a.inpi, hash_marcacao(sb, b)))
     print("gerado:", nome)
 
 
