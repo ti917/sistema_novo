@@ -3,7 +3,7 @@
 -- Desfazer (se precisar): drop table public.laudos_tecnicos;
 create table if not exists public.laudos_tecnicos (
   id uuid primary key default gen_random_uuid(),
-  unidade_id uuid not null,
+  unidade_id text not null, -- id da unidade (unidades_oficiais.id e numero): guardado como texto
   unidade_nome text,
   empresa text,
   tipo text not null check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE')),
@@ -44,3 +44,6 @@ notify pgrst, 'reload schema';
 -- 04/12/2026: marca o laudo ANTIGO que foi substituido por um arquivo novo (fica guardado em "Anteriores guardados").
 alter table public.laudos_tecnicos add column if not exists substituido_em timestamptz;
 notify pgrst, 'reload schema';
+
+-- 04/12/2026: corrige o tipo de unidade_id (era uuid, mas unidades_oficiais.id e numero). Tabela estava vazia.
+-- (ja executado no Supabase) alter table public.laudos_tecnicos alter column unidade_id type text using unidade_id::text;
