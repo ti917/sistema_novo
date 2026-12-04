@@ -76,6 +76,9 @@ alter table public.cotacao_produtos add column if not exists conteudo_qtd numeri
 alter table public.cotacao_produtos add column if not exists conteudo_un text;
 alter table public.cotacao_itens add column if not exists conteudo_qtd numeric;
 alter table public.cotacao_itens add column if not exists conteudo_un text;
+-- o fornecedor tambem pode informar o conteudo da embalagem dele (prevalece sobre o do Financeiro)
+alter table public.cotacao_respostas add column if not exists conteudo_qtd numeric;
+alter table public.cotacao_respostas add column if not exists conteudo_un text;
 
 -- 5) Funcoes da pagina publica do fornecedor (security definer: so enxergam o que o token libera)
 create or replace function public.cotacao_publica_obter(p_token text)
@@ -89,7 +92,8 @@ begin
   select coalesce(jsonb_agg(jsonb_build_object(
       'id', i.id, 'codigo', i.codigo, 'categoria', i.categoria, 'descricao', i.descricao, 'unidade', i.unidade,
       'quantidade', i.quantidade, 'observacao', i.observacao, 'conteudo_qtd', i.conteudo_qtd, 'conteudo_un', i.conteudo_un,
-      'valor_unitario', r.valor_unitario, 'marca', r.marca, 'resp_obs', r.observacao, 'indisponivel', coalesce(r.indisponivel, false)
+      'valor_unitario', r.valor_unitario, 'marca', r.marca, 'resp_obs', r.observacao, 'indisponivel', coalesce(r.indisponivel, false),
+      'resp_conteudo_qtd', r.conteudo_qtd, 'resp_conteudo_un', r.conteudo_un
     ) order by i.ordem, i.descricao), '[]'::jsonb)
   into v_itens
   from public.cotacao_convite_itens ci
@@ -106,7 +110,7 @@ end $$;
 
 create or replace function public.cotacao_publica_responder(p_token text, p_geral jsonb, p_itens jsonb)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare v_conv public.cotacao_convites; v_enc boolean; r jsonb; v_val numeric; v_n int := 0; v_falta int; v_com int;
+declare v_conv public.cotacao_convites; v_enc boolean; r jsonb; v_val numeric; v_n int := 0; v_falta int; v_com int; v_cq numeric;
 begin
   if p_token is null or length(p_token) < 20 then return jsonb_build_object('ok', false, 'erro', 'link invalido'); end if;
   select * into v_conv from public.cotacao_convites where token = p_token;
@@ -130,13 +134,17 @@ begin
     -- so grava item que pertence ao convite deste fornecedor
     if not exists (select 1 from public.cotacao_convite_itens where convite_id = v_conv.id and item_id = (r->>'item_id')::uuid) then continue; end if;
     v_val := nullif(replace(coalesce(r->>'valor_unitario', ''), ',', '.'), '')::numeric;
+    v_cq := nullif(replace(coalesce(r->>'conteudo_qtd', ''), ',', '.'), '')::numeric;
+    if v_cq is not null and (v_cq <= 0 or v_cq > 1000000) then v_cq := null; end if;
     if v_val is not null and v_val < 0 then v_val := null; end if;
-    insert into public.cotacao_respostas (convite_id, item_id, valor_unitario, marca, observacao, indisponivel, atualizado_em)
+    insert into public.cotacao_respostas (convite_id, item_id, valor_unitario, marca, observacao, indisponivel, conteudo_qtd, conteudo_un, atualizado_em)
     values (v_conv.id, (r->>'item_id')::uuid, case when coalesce((r->>'indisponivel')::boolean, false) then null else v_val end,
             left(nullif(trim(coalesce(r->>'marca', '')), ''), 120), left(nullif(trim(coalesce(r->>'observacao', '')), ''), 300),
-            coalesce((r->>'indisponivel')::boolean, false), now())
+            coalesce((r->>'indisponivel')::boolean, false), case when coalesce((r->>'indisponivel')::boolean, false) then null else v_cq end,
+            case when v_cq is null or coalesce((r->>'indisponivel')::boolean, false) then null else left(nullif(trim(coalesce(r->>'conteudo_un', '')), ''), 40) end, now())
     on conflict (convite_id, item_id) do update set valor_unitario = excluded.valor_unitario, marca = excluded.marca,
-      observacao = excluded.observacao, indisponivel = excluded.indisponivel, atualizado_em = now();
+      observacao = excluded.observacao, indisponivel = excluded.indisponivel,
+      conteudo_qtd = excluded.conteudo_qtd, conteudo_un = excluded.conteudo_un, atualizado_em = now();
     v_n := v_n + 1;
   end loop;
   update public.cotacao_convites set status = 'respondida', respondido_em = now(),
