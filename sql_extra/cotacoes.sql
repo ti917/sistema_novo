@@ -71,6 +71,12 @@ begin
   end loop;
 end $$;
 
+-- 4b) Conteudo da embalagem (ex.: 1 pacote = 100 unidades). So ADICIONA colunas, nada existente muda.
+alter table public.cotacao_produtos add column if not exists conteudo_qtd numeric;
+alter table public.cotacao_produtos add column if not exists conteudo_un text;
+alter table public.cotacao_itens add column if not exists conteudo_qtd numeric;
+alter table public.cotacao_itens add column if not exists conteudo_un text;
+
 -- 5) Funcoes da pagina publica do fornecedor (security definer: so enxergam o que o token libera)
 create or replace function public.cotacao_publica_obter(p_token text)
 returns jsonb language plpgsql stable security definer set search_path = public as $$
@@ -82,7 +88,7 @@ begin
   select * into v_cot from public.cotacoes where id = v_conv.cotacao_id;
   select coalesce(jsonb_agg(jsonb_build_object(
       'id', i.id, 'codigo', i.codigo, 'categoria', i.categoria, 'descricao', i.descricao, 'unidade', i.unidade,
-      'quantidade', i.quantidade, 'observacao', i.observacao,
+      'quantidade', i.quantidade, 'observacao', i.observacao, 'conteudo_qtd', i.conteudo_qtd, 'conteudo_un', i.conteudo_un,
       'valor_unitario', r.valor_unitario, 'marca', r.marca, 'resp_obs', r.observacao, 'indisponivel', coalesce(r.indisponivel, false)
     ) order by i.ordem, i.descricao), '[]'::jsonb)
   into v_itens
