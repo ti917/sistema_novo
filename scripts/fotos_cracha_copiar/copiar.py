@@ -21,7 +21,7 @@ def req(metodo, caminho, corpo=None, extra=None, binario=False):
     if extra:
         h.update(extra)
     r = urllib.request.Request(URL + caminho, data=corpo, headers=h, method=metodo)
-    with urllib.request.urlopen(r, timeout=60) as resp:
+    with urllib.request.urlopen(r, timeout=45) as resp:
         dados = resp.read()
         return dados if binario else (json.loads(dados) if dados else None)
 
@@ -36,7 +36,9 @@ def main():
     linhas = req("GET", "/rest/v1/fotos_cracha?select=id,url_foto&caminho_privado=is.null&url_foto=not.is.null&limit=5000")
     total = len(linhas)
     copiadas = ja_existia = sem_caminho = erros = 0
-    for l in linhas:
+    for i, l in enumerate(linhas, 1):
+        if i % 25 == 0:
+            print("progresso: %d/%d (copiadas %d, erros %d)" % (i, total, copiadas, erros), flush=True)
         cam = caminho_da_url(l.get("url_foto"))
         if not cam:
             sem_caminho += 1  # URL de outro lugar/formato: não mexe
