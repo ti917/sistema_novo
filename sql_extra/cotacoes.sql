@@ -100,13 +100,26 @@ end $$;
 
 create or replace function public.cotacao_publica_responder(p_token text, p_geral jsonb, p_itens jsonb)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare v_conv public.cotacao_convites; v_enc boolean; r jsonb; v_val numeric; v_n int := 0;
+declare v_conv public.cotacao_convites; v_enc boolean; r jsonb; v_val numeric; v_n int := 0; v_falta int; v_com int;
 begin
   if p_token is null or length(p_token) < 20 then return jsonb_build_object('ok', false, 'erro', 'link invalido'); end if;
   select * into v_conv from public.cotacao_convites where token = p_token;
   if not found then return jsonb_build_object('ok', false, 'erro', 'link invalido'); end if;
   select (status = 'encerrada') into v_enc from public.cotacoes where id = v_conv.cotacao_id;
   if v_enc then return jsonb_build_object('ok', false, 'erro', 'cotacao encerrada'); end if;
+  -- Regras: todo item liberado precisa de resposta (valor > 0 ou 'nao tenho'); se tem algum preco, as 4 condicoes sao obrigatorias
+  select count(*) into v_falta from public.cotacao_convite_itens ci
+   where ci.convite_id = v_conv.id and not exists (
+     select 1 from jsonb_array_elements(coalesce(p_itens, '[]'::jsonb)) e
+      where (e->>'item_id') = ci.item_id::text
+        and (coalesce((e->>'indisponivel')::boolean, false) or coalesce(nullif(replace(coalesce(e->>'valor_unitario', ''), ',', '.'), '')::numeric, 0) > 0));
+  if v_falta > 0 then return jsonb_build_object('ok', false, 'erro', 'itens sem resposta'); end if;
+  select count(*) into v_com from jsonb_array_elements(coalesce(p_itens, '[]'::jsonb)) e
+   where not coalesce((e->>'indisponivel')::boolean, false) and coalesce(nullif(replace(coalesce(e->>'valor_unitario', ''), ',', '.'), '')::numeric, 0) > 0;
+  if v_com > 0 and (trim(coalesce(p_geral->>'prazo_entrega', '')) = '' or trim(coalesce(p_geral->>'validade_proposta', '')) = ''
+                    or trim(coalesce(p_geral->>'condicao_pagamento', '')) = '' or trim(coalesce(p_geral->>'frete', '')) = '') then
+    return jsonb_build_object('ok', false, 'erro', 'condicoes obrigatorias');
+  end if;
   for r in select * from jsonb_array_elements(coalesce(p_itens, '[]'::jsonb)) loop
     -- so grava item que pertence ao convite deste fornecedor
     if not exists (select 1 from public.cotacao_convite_itens where convite_id = v_conv.id and item_id = (r->>'item_id')::uuid) then continue; end if;
