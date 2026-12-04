@@ -1024,6 +1024,10 @@
             <span style="flex: 1;">Compras</span>
             <span id="badge-compras-pendentes" class="badge-sidebar-alerta hidden" title="Pedidos de compra aguardando análise">0</span>
         </div>
+            <div class="sidebar-item" data-target="tela-cotacoes">
+            <i class="fa-solid fa-scale-balanced"></i>
+            <span>Cotações</span>
+        </div>
             <div class="sidebar-item" data-target="tela-conciliacao-bancaria">
             <i class="fa-solid fa-building-columns"></i>
             <span>Conciliação Bancária</span>
@@ -2592,6 +2596,7 @@
             <!-- NOVA TELA: LOG DE AUDITORIA                                  -->
             <!-- ============================================================ -->
             <section id="tela-compras" class="view-section hidden"><div id="cp-raiz"></div></section>
+            <section id="tela-cotacoes" class="view-section hidden"><div id="cq-raiz"></div></section>
 
             <!-- ============ CONCILIAÇÃO BANCÁRIA (OFX) ============ -->
             <section id="tela-conciliacao-bancaria" class="view-section hidden">
@@ -4764,6 +4769,7 @@ let jurosDaParcela = lanc.juros || 0;
             'tela-notas-receber': 'notas-a-receber',
             'tela-almoxarifado': 'almoxarifado',
             'tela-compras': 'compras',
+            'tela-cotacoes': 'cotacoes',
             'tela-notas-fiscais': 'notas-fiscais',
             'tela-dre': 'dre',
             'tela-auditoria': 'auditoria',
@@ -4840,6 +4846,7 @@ let jurosDaParcela = lanc.juros || 0;
                     if (btn.dataset.target === 'tela-auditoria') { carregarAuditoria(); }
                     if (btn.dataset.target === 'tela-conciliacao-bancaria' && window.carregarConciliacaoBancaria) { carregarConciliacaoBancaria(); }
                     if (btn.dataset.target === 'tela-compras' && window.carregarCompras) { carregarCompras(); }
+                    if (btn.dataset.target === 'tela-cotacoes' && window.carregarCotacoes) { if (window.CQ) { window.CQ.aba = 'cotacoes'; window.CQ.cur = null; } carregarCotacoes(); }
                     // NOVO: telas de Cartões Corporativos e Configurar Usuários (ETAPA 1)
                     if (btn.dataset.target === 'tela-cartoes-corporativos') { renderizarCartoesCorporativos(); }
                     // NOVO: tela de Licitações (ETAPA 2)
@@ -24659,6 +24666,447 @@ window.precarregarListasFinanceiro = async function () {
 })();
 </script>
 <!-- ============ FIM MODULO COMPRAS ============ -->
+
+<script>
+// 04/12/2026 — Cotações: o Financeiro monta a lista de itens (produtos cadastrados por ele), escolhe os fornecedores e quais itens cotar com cada um,
+// envia um link por WhatsApp ou e-mail; o fornecedor preenche em cotacao.html (sem login) e as respostas aparecem aqui num mapa comparativo
+// (menor preço em destaque) com Excel. Precisa do SQL sql_extra/cotacoes.sql. Grava só nas tabelas cotacao_* (nada existente é alterado).
+(function(){
+  var CQ = { aba: 'cotacoes', lista: [], produtos: [], cur: null, rasc: [], rascInfo: {} };
+  function $(id){ return document.getElementById(id); }
+  function sb(){ return window.supabaseClient || supabaseClient; }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function money(v){ return Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}); }
+  function fmtData(iso){ var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso||'')); return m ? m[3]+'/'+m[2]+'/'+m[1] : ''; }
+  function fmtDH(iso){ if (!iso) return ''; var d = new Date(iso); return d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'}); }
+  function qtdFmt(n){ return Number(n||0).toLocaleString('pt-BR'); }
+  function empresaAtual(){ try { return (typeof empresaFinanceiraSelecionada !== 'undefined' && empresaFinanceiraSelecionada && empresaFinanceiraSelecionada !== 'Todas') ? empresaFinanceiraSelecionada : null; } catch(e){ return null; } }
+  function autor(){ try { return (typeof usuarioAtual !== 'undefined' && usuarioAtual) ? usuarioAtual.nome : null; } catch(e){ return null; } }
+  function semTabela(e){ return e && /cotacao_|cotacoes|does not exist|schema cache/i.test(e.message || ''); }
+  var TH = 'padding:11px 10px;text-align:left;font-size:.74rem;text-transform:uppercase;letter-spacing:.04em;background:var(--cor-header-tabela);color:var(--cor-texto-secundario);white-space:nowrap;';
+  var TD = 'padding:10px;border-bottom:1px solid var(--cor-borda);font-size:.84rem;vertical-align:middle;color:var(--cor-texto-principal);';
+  var WRAP = 'overflow-x:auto;border:1px solid var(--cor-borda);border-radius:12px;background:var(--cor-fundo-tabela);';
+  var UNIDADES = ['Unidade','Fardo','Pacote','Caixa','Galão','Rolo','Par','Kg','Litro','Frasco','Saco','Resma'];
+  function avisoSql(box){ box.innerHTML = '<div style="padding:24px;border:1px dashed var(--cor-borda);border-radius:12px;color:var(--cor-texto-secundario);"><b style="color:var(--cor-texto-principal);">Falta criar as tabelas de Cotações no banco.</b><br>Rodar o arquivo <code>sql_extra/cotacoes.sql</code> no SQL Editor do Supabase (só cria tabelas novas).</div>'; }
+  function modal(id, html, largura){
+    var antigo = $(id); if (antigo) antigo.remove();
+    var m = document.createElement('div'); m.id = id;
+    m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100000;display:flex;align-items:flex-start;justify-content:center;padding:24px 14px;overflow:auto;';
+    m.innerHTML = '<div style="background:var(--cor-principal);color:var(--cor-texto-principal);border:1px solid var(--cor-borda);border-radius:14px;max-width:'+(largura||560)+'px;width:100%;padding:20px;">'+html+'</div>';
+    document.body.appendChild(m); return m;
+  }
+  function fechar(id){ var m = $(id); if (m) m.remove(); }
+
+  // ---------- Tela / abas ----------
+  window.carregarCotacoes = function(){
+    var raiz = $('cq-raiz'); if (!raiz) return;
+    if (CQ.cur && CQ.aba === 'detalhe') return renderDetalhe();
+    var abas = [['cotacoes','Cotações'],['produtos','Produtos para cotar']];
+    raiz.innerHTML = '<div style="margin-bottom:16px;"><h2 style="margin:0;color:var(--cor-texto-principal);"><i class="fa-solid fa-scale-balanced" style="color:var(--cor-acento);"></i> Cotações</h2>'
+      + '<p style="color:var(--cor-texto-secundario);font-size:.85rem;margin-top:5px;">Monte a lista de itens, mande o link para cada fornecedor (WhatsApp ou e-mail) e compare os preços lado a lado.</p></div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">' + abas.map(function(a){ var at = CQ.aba === a[0]; return '<button class="btn-export" style="'+(at ? 'background:var(--cor-acento);color:#000;font-weight:800;' : '')+'" onclick="CQ_aba(\''+a[0]+'\')">'+a[1]+'</button>'; }).join('') + '</div>'
+      + '<div id="cq-conteudo"></div>';
+    if (CQ.aba === 'produtos') carregarProdutos(); else carregarLista();
+  };
+  window.CQ_aba = function(a){ CQ.aba = a; CQ.cur = null; window.carregarCotacoes(); };
+
+  // ---------- Lista de cotações ----------
+  async function carregarLista(){
+    var box = $('cq-conteudo'); box.innerHTML = '<p style="padding:20px;"><i class="fa-solid fa-spinner fa-spin"></i> Carregando...</p>';
+    var q = sb().from('cotacoes').select('*, cotacao_itens(id), cotacao_convites(id,status)').order('criado_em', { ascending: false }).limit(200);
+    var emp = empresaAtual(); if (emp) q = q.or('empresa.eq."'+emp.replace(/"/g,'')+'",empresa.is.null');
+    var r = await q;
+    if (r.error){ if (semTabela(r.error)) return avisoSql(box); box.innerHTML = '<p style="padding:20px;color:var(--cor-perigo);">Erro: '+esc(r.error.message)+'</p>'; return; }
+    CQ.lista = r.data || [];
+    var h = '<div style="margin-bottom:14px;"><button class="btn-export" style="background:#27ae60;color:#fff;" onclick="CQ_nova()"><i class="fa-solid fa-plus"></i> Nova cotação</button></div>';
+    if (!CQ.lista.length){ box.innerHTML = h + '<p style="padding:24px;text-align:center;color:var(--cor-texto-secundario);">Nenhuma cotação ainda. Clique em "Nova cotação".</p>'; return; }
+    h += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;">';
+    CQ.lista.forEach(function(c){
+      var conv = c.cotacao_convites || [], resp = conv.filter(function(x){ return x.status === 'respondida'; }).length, enc = c.status === 'encerrada';
+      h += '<div onclick="CQ_abrir(\''+c.id+'\')" style="cursor:pointer;padding:16px;border-radius:14px;border:1px solid var(--cor-borda);border-left:4px solid '+(enc ? '#94a3b8' : 'var(--cor-acento)')+';background:var(--cor-fundo-caixa);">'
+        + '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;"><b style="font-size:.95rem;">'+esc(c.titulo)+'</b><span style="font-size:.68rem;font-weight:800;text-transform:uppercase;padding:3px 9px;border-radius:20px;background:'+(enc ? 'rgba(148,163,184,.2);color:#94a3b8' : 'rgba(46,204,113,.16);color:#2ecc71')+';">'+(enc ? 'Encerrada' : 'Aberta')+'</span></div>'
+        + '<div style="font-size:.78rem;color:var(--cor-texto-secundario);margin-top:8px;line-height:1.6;">'+(c.cotacao_itens||[]).length+' itens · '+conv.length+' fornecedor(es) · <b style="color:var(--cor-texto-principal);">'+resp+' resposta(s)</b><br>Criada em '+fmtData(c.criado_em)+(c.criado_por ? ' por '+esc(c.criado_por) : '')+(c.prazo_resposta ? '<br>Responder até '+fmtData(c.prazo_resposta) : '')+'</div></div>';
+    });
+    box.innerHTML = h + '</div>';
+  }
+
+  // ---------- Produtos para cotar ----------
+  async function carregarProdutos(){
+    var box = $('cq-conteudo'); box.innerHTML = '<p style="padding:20px;"><i class="fa-solid fa-spinner fa-spin"></i> Carregando...</p>';
+    var r = await sb().from('cotacao_produtos').select('*').order('categoria', { nullsFirst: false }).order('nome');
+    if (r.error){ if (semTabela(r.error)) return avisoSql(box); box.innerHTML = '<p style="padding:20px;color:var(--cor-perigo);">Erro: '+esc(r.error.message)+'</p>'; return; }
+    CQ.produtos = r.data || [];
+    var h = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;"><button class="btn-export" style="background:#27ae60;color:#fff;" onclick="CQ_editarProduto(null)"><i class="fa-solid fa-plus"></i> Novo produto</button>'
+      + '<span style="font-size:.8rem;color:var(--cor-texto-secundario);">Cadastre aqui o que o Financeiro quer cotar. Produto novo também pode ser cadastrado direto ao montar a cotação.</span></div>';
+    if (!CQ.produtos.length){ box.innerHTML = h + '<p style="padding:24px;text-align:center;color:var(--cor-texto-secundario);">Nenhum produto cadastrado ainda.</p>'; return; }
+    h += '<div style="'+WRAP+'"><table style="width:100%;border-collapse:collapse;min-width:640px;"><thead><tr><th style="'+TH+'">Código</th><th style="'+TH+'">Produto</th><th style="'+TH+'">Categoria</th><th style="'+TH+'">Unidade</th><th style="'+TH+'">Situação</th><th style="'+TH+'"></th></tr></thead><tbody>';
+    CQ.produtos.forEach(function(p){
+      h += '<tr><td style="'+TD+'">'+esc(p.codigo || '-')+'</td><td style="'+TD+'"><b>'+esc(p.nome)+'</b></td><td style="'+TD+'">'+esc(p.categoria || '-')+'</td><td style="'+TD+'">'+esc(p.unidade)+'</td><td style="'+TD+'">'+(p.ativo ? 'Ativo' : '<span style="opacity:.6;">Inativo</span>')+'</td>'
+        + '<td style="'+TD+'white-space:nowrap;"><button class="btn-export" onclick="CQ_editarProduto(\''+p.id+'\')">Editar</button> <button class="btn-export" style="color:#e74c3c;" title="Excluir produto" onclick="CQ_excluirProduto(\''+p.id+'\')"><i class="fa-solid fa-trash"></i></button></td></tr>';
+    });
+    box.innerHTML = h + '</tbody></table></div>';
+  }
+  function datalistUn(){ return '<datalist id="cq-un-list">'+UNIDADES.map(function(u){ return '<option value="'+u+'">'; }).join('')+'</datalist>'; }
+  window.CQ_editarProduto = function(id){
+    var p = id ? CQ.produtos.find(function(x){ return x.id === id; }) : { nome:'', codigo:'', categoria:'', unidade:'Unidade', ativo:true };
+    if (!p) return;
+    modal('cq-m-prod', '<div style="font-size:1.1rem;font-weight:800;margin-bottom:12px;">'+(id ? 'Editar produto' : 'Novo produto')+'</div>'
+      + '<label style="font-size:.78rem;">Produto *</label><input id="cq-p-nome" class="modern-input" style="width:100%;margin-bottom:10px;" value="'+esc(p.nome)+'" placeholder="Ex.: Papel toalha">'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><div><label style="font-size:.78rem;">Código (opcional)</label><input id="cq-p-cod" class="modern-input" style="width:100%;margin-bottom:10px;" value="'+esc(p.codigo||'')+'"></div>'
+      + '<div><label style="font-size:.78rem;">Unidade</label><input id="cq-p-un" list="cq-un-list" class="modern-input" style="width:100%;margin-bottom:10px;" value="'+esc(p.unidade||'Unidade')+'"></div></div>'+datalistUn()
+      + '<label style="font-size:.78rem;">Categoria</label><input id="cq-p-cat" class="modern-input" style="width:100%;margin-bottom:10px;" value="'+esc(p.categoria||'')+'" placeholder="Ex.: Papéis">'
+      + '<label style="display:flex;gap:8px;align-items:center;font-size:.84rem;margin-bottom:14px;"><input type="checkbox" id="cq-p-ativo"'+(p.ativo ? ' checked' : '')+'> Ativo</label>'
+      + '<div style="display:flex;gap:8px;justify-content:flex-end;"><button class="btn-export" onclick="document.getElementById(\'cq-m-prod\').remove()">Cancelar</button><button class="btn-export" style="background:#27ae60;color:#fff;" onclick="CQ_salvarProduto(\''+(id||'')+'\')">Salvar</button></div>', 480);
+  };
+  window.CQ_salvarProduto = async function(id){
+    var nome = $('cq-p-nome').value.trim(); if (!nome) return mostrarAlerta('Informe o nome do produto.', 'aviso');
+    var pl = { nome: nome, codigo: $('cq-p-cod').value.trim() || null, categoria: $('cq-p-cat').value.trim() || null, unidade: $('cq-p-un').value.trim() || 'Unidade', ativo: $('cq-p-ativo').checked };
+    var r;
+    if (id) r = await sb().from('cotacao_produtos').update(pl).eq('id', id).select('id');
+    else r = await sb().from('cotacao_produtos').insert([Object.assign({ empresa: empresaAtual(), criado_por: autor() }, pl)]).select('id');
+    if (r.error) return mostrarAlerta(/duplicate|unique/i.test(r.error.message) ? 'Já existe um produto com esse nome.' : 'Erro: ' + r.error.message, 'erro');
+    if (!r.data || !r.data.length) return mostrarAlerta('O banco não gravou o produto (sem permissão?).', 'erro');
+    fechar('cq-m-prod'); mostrarAlerta('Produto salvo.', 'sucesso'); carregarProdutos();
+  };
+  window.CQ_excluirProduto = async function(id){
+    var p = CQ.produtos.find(function(x){ return x.id === id; }); if (!p) return;
+    if (!(await window.mostrarConfirmacao('Excluir o produto <b>'+esc(p.nome)+'</b> da lista de produtos para cotar?<br><br>Cotações já feitas continuam com o nome dele.'))) return;
+    var r = await sb().from('cotacao_produtos').delete().eq('id', id).select('id');
+    if (r.error || !r.data || !r.data.length) return mostrarAlerta('Não consegui excluir o produto.', 'erro');
+    mostrarAlerta('Produto excluído.', 'sucesso'); carregarProdutos();
+  };
+
+  // ---------- Nova cotação ----------
+  window.CQ_nova = async function(){
+    CQ.rasc = []; CQ.rascInfo = {};
+    var r = await sb().from('cotacao_produtos').select('*').eq('ativo', true).order('nome');
+    if (r.error){ if (semTabela(r.error)) return mostrarAlerta('Falta rodar o SQL de Cotações no Supabase.', 'aviso'); return mostrarAlerta('Erro: ' + r.error.message, 'erro'); }
+    CQ.produtos = r.data || [];
+    modal('cq-m-nova', '<div style="font-size:1.15rem;font-weight:800;margin-bottom:12px;"><i class="fa-solid fa-scale-balanced" style="color:var(--cor-acento);"></i> Nova cotação</div>'
+      + '<div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;"><div><label style="font-size:.78rem;">Título *</label><input id="cq-n-tit" class="modern-input" style="width:100%;margin-bottom:10px;" placeholder="Ex.: HMA - pedido de 15 dias"></div>'
+      + '<div><label style="font-size:.78rem;">Responder até</label><input id="cq-n-prazo" type="date" class="modern-input" style="width:100%;margin-bottom:10px;"></div></div>'
+      + '<label style="font-size:.78rem;">Recado para o fornecedor (opcional)</label><input id="cq-n-obs" class="modern-input" style="width:100%;margin-bottom:12px;" maxlength="300" placeholder="Ex.: preços para entrega no Hospital ...">'
+      + '<div style="border:1px solid var(--cor-borda);border-radius:12px;padding:12px;margin-bottom:12px;">'
+      + '<div style="font-weight:800;font-size:.88rem;margin-bottom:8px;">Itens da cotação</div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"><input id="cq-n-busca" class="modern-input" style="flex:1;min-width:200px;" placeholder="Buscar produto cadastrado..." oninput="CQ_filtrarProd()">'
+      + '<button class="btn-export" onclick="CQ_novoProdRapido()"><i class="fa-solid fa-plus"></i> Produto novo</button>'
+      + '<button class="btn-export" onclick="document.getElementById(\'cq-n-xlsx\').click()"><i class="fa-solid fa-file-excel"></i> Importar planilha</button><input type="file" id="cq-n-xlsx" accept=".xlsx" style="display:none;" onchange="CQ_importar(this)"></div>'
+      + '<div id="cq-n-sug" style="max-height:150px;overflow:auto;margin-bottom:10px;"></div><div id="cq-n-itens"></div></div>'
+      + '<label style="display:flex;gap:8px;align-items:center;font-size:.82rem;margin-bottom:14px;"><input type="checkbox" id="cq-n-cad" checked> Cadastrar na lista de produtos os itens que ainda não estão lá</label>'
+      + '<div style="display:flex;gap:8px;justify-content:flex-end;"><button class="btn-export" onclick="document.getElementById(\'cq-m-nova\').remove()">Cancelar</button><button class="btn-export" id="cq-n-salvar" style="background:#27ae60;color:#fff;" onclick="CQ_salvarNova()">Criar cotação</button></div>', 760);
+    CQ_filtrarProd(); desenharRasc();
+  };
+  window.CQ_filtrarProd = function(){
+    var q = ($('cq-n-busca').value || '').toLowerCase().trim(), ja = {}; CQ.rasc.forEach(function(i){ if (i.produto_id) ja[i.produto_id] = 1; });
+    var lista = CQ.produtos.filter(function(p){ return !ja[p.id] && (!q || (p.nome + ' ' + (p.categoria||'') + ' ' + (p.codigo||'')).toLowerCase().indexOf(q) >= 0); }).slice(0, 40);
+    $('cq-n-sug').innerHTML = lista.length ? lista.map(function(p){ return '<div onclick="CQ_addProd(\''+p.id+'\')" style="cursor:pointer;display:flex;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;font-size:.84rem;" onmouseover="this.style.background=\'rgba(148,163,184,.15)\'" onmouseout="this.style.background=\'\'"><span><b>'+esc(p.nome)+'</b> <span style="opacity:.6;">'+esc(p.categoria||'')+'</span></span><span style="opacity:.7;">'+esc(p.unidade)+' &nbsp;<i class="fa-solid fa-plus"></i></span></div>'; }).join('')
+      : '<div style="font-size:.8rem;opacity:.65;padding:6px 10px;">'+(CQ.produtos.length ? 'Nenhum produto encontrado (ou todos já estão na cotação).' : 'Nenhum produto cadastrado ainda: use "Produto novo" ou "Importar planilha".')+'</div>';
+  };
+  window.CQ_addProd = function(id){
+    var p = CQ.produtos.find(function(x){ return x.id === id; }); if (!p) return;
+    CQ.rasc.push({ produto_id: p.id, codigo: p.codigo, categoria: p.categoria, descricao: p.nome, unidade: p.unidade, quantidade: 1, observacao: '' });
+    desenharRasc(); CQ_filtrarProd();
+  };
+  window.CQ_novoProdRapido = function(){
+    modal('cq-m-rapido', '<div style="font-size:1.05rem;font-weight:800;margin-bottom:12px;">Cadastrar produto novo</div>'
+      + '<label style="font-size:.78rem;">Produto *</label><input id="cq-r-nome" class="modern-input" style="width:100%;margin-bottom:10px;">'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><div><label style="font-size:.78rem;">Categoria</label><input id="cq-r-cat" class="modern-input" style="width:100%;margin-bottom:10px;"></div>'
+      + '<div><label style="font-size:.78rem;">Unidade</label><input id="cq-r-un" list="cq-un-list" class="modern-input" style="width:100%;margin-bottom:10px;" value="Unidade"></div></div>'+datalistUn()
+      + '<div style="display:flex;gap:8px;justify-content:flex-end;"><button class="btn-export" onclick="document.getElementById(\'cq-m-rapido\').remove()">Cancelar</button><button class="btn-export" style="background:#27ae60;color:#fff;" onclick="CQ_salvarRapido()">Cadastrar e adicionar</button></div>', 440);
+  };
+  window.CQ_salvarRapido = async function(){
+    var nome = $('cq-r-nome').value.trim(); if (!nome) return mostrarAlerta('Informe o nome do produto.', 'aviso');
+    var pl = { nome: nome, categoria: $('cq-r-cat').value.trim() || null, unidade: $('cq-r-un').value.trim() || 'Unidade', empresa: empresaAtual(), criado_por: autor() };
+    var r = await sb().from('cotacao_produtos').insert([pl]).select('*');
+    if (r.error){ if (/duplicate|unique/i.test(r.error.message)) return mostrarAlerta('Já existe um produto com esse nome: busque ele na lista.', 'aviso'); return mostrarAlerta('Erro: ' + r.error.message, 'erro'); }
+    var p = r.data && r.data[0]; if (!p) return mostrarAlerta('O banco não gravou o produto.', 'erro');
+    CQ.produtos.push(p); fechar('cq-m-rapido'); CQ_addProd(p.id);
+  };
+  function desenharRasc(){
+    var box = $('cq-n-itens'); if (!box) return;
+    if (!CQ.rasc.length){ box.innerHTML = '<div style="font-size:.82rem;opacity:.65;text-align:center;padding:10px;">Nenhum item ainda.</div>'; return; }
+    box.innerHTML = '<div style="'+WRAP+'"><table style="width:100%;border-collapse:collapse;min-width:540px;"><thead><tr><th style="'+TH+'">Item</th><th style="'+TH+'">Unidade</th><th style="'+TH+'width:110px;">Quantidade</th><th style="'+TH+'"></th></tr></thead><tbody>'
+      + CQ.rasc.map(function(i, k){ return '<tr><td style="'+TD+'"><b>'+esc(i.descricao)+'</b><div style="font-size:.74rem;opacity:.65;">'+esc([i.codigo, i.categoria].filter(Boolean).join(' · '))+'</div></td><td style="'+TD+'">'+esc(i.unidade||'')+'</td>'
+        + '<td style="'+TD+'"><input type="number" min="0" step="any" class="modern-input" style="width:100%;" value="'+(i.quantidade||0)+'" onchange="CQ.rasc[' + k + '].quantidade=parseFloat(this.value)||0"></td>'
+        + '<td style="'+TD+'"><button class="btn-export" style="color:#e74c3c;" onclick="CQ_rmRasc('+k+')" title="Tirar da cotação"><i class="fa-solid fa-xmark"></i></button></td></tr>'; }).join('')
+      + '</tbody></table></div><div style="font-size:.76rem;opacity:.7;margin-top:6px;">'+CQ.rasc.length+' item(ns)</div>';
+  }
+  window.CQ = CQ;
+  window.CQ_rmRasc = function(k){ CQ.rasc.splice(k, 1); desenharRasc(); CQ_filtrarProd(); };
+
+  // Importa uma planilha no formato da HMA (Código, Categoria, Descrição, Unidade, Qtd. Solicitada)
+  window.CQ_importar = async function(inp){
+    var f = inp.files && inp.files[0]; inp.value = ''; if (!f) return;
+    if (typeof ExcelJS === 'undefined') return mostrarAlerta('Biblioteca de Excel não carregou. Recarregue a página.', 'erro');
+    try {
+      var wb = new ExcelJS.Workbook(); await wb.xlsx.load(await f.arrayBuffer());
+      var ws = wb.worksheets[0]; if (!ws) throw new Error('planilha vazia');
+      var val = function(c){ var v = c && c.value; if (v && typeof v === 'object'){ if (v.result !== undefined) v = v.result; else if (v.richText) v = v.richText.map(function(t){ return t.text; }).join(''); else if (v.text) v = v.text; } return v == null ? '' : v; };
+      var hdr = 0, col = {};
+      for (var rr = 1; rr <= Math.min(ws.rowCount, 15) && !hdr; rr++){
+        var tmp = {}; ws.getRow(rr).eachCell(function(c, n){ var t = String(val(c)).toLowerCase();
+          if (/^c[oó]d/.test(t)) tmp.cod = n; else if (/categ/.test(t)) tmp.cat = n; else if (/descri|material|produto|item/.test(t)) tmp.desc = n; else if (/unid/.test(t)) tmp.un = n; else if (/qtd|quant/.test(t)) tmp.qtd = n; else if (/obs/.test(t)) tmp.obs = n; });
+        if (tmp.desc && tmp.qtd){ hdr = rr; col = tmp; }
+      }
+      if (!hdr) return mostrarAlerta('Não achei o cabeçalho (precisa ter colunas de Descrição e Quantidade).', 'aviso');
+      var n = 0, vazias = 0;
+      for (var r = hdr + 1; r <= ws.rowCount; r++){
+        var row = ws.getRow(r), d = String(val(row.getCell(col.desc))).trim(); if (!d) continue;
+        var q = parseFloat(String(val(row.getCell(col.qtd))).replace(',', '.')) || 0; if (!q) vazias++;
+        var prod = CQ.produtos.find(function(p){ return p.nome.toLowerCase() === d.toLowerCase(); });
+        if (CQ.rasc.some(function(i){ return i.descricao.toLowerCase() === d.toLowerCase(); })) continue;
+        CQ.rasc.push({ produto_id: prod ? prod.id : null, codigo: col.cod ? String(val(row.getCell(col.cod))).trim() || null : null, categoria: col.cat ? String(val(row.getCell(col.cat))).trim() || null : null,
+          descricao: d, unidade: col.un ? String(val(row.getCell(col.un))).trim() || 'Unidade' : 'Unidade', quantidade: q, observacao: col.obs ? String(val(row.getCell(col.obs))).trim() : '' });
+        n++;
+      }
+      desenharRasc(); CQ_filtrarProd();
+      mostrarAlerta(n + ' item(ns) importado(s)' + (vazias ? '. ' + vazias + ' sem quantidade: confira antes de criar.' : '.'), vazias ? 'aviso' : 'sucesso');
+    } catch(e){ mostrarAlerta('Não consegui ler a planilha: ' + (e.message || e), 'erro'); }
+  };
+  window.CQ_salvarNova = async function(){
+    var tit = $('cq-n-tit').value.trim(); if (!tit) return mostrarAlerta('Informe o título da cotação.', 'aviso');
+    if (!CQ.rasc.length) return mostrarAlerta('Adicione pelo menos um item.', 'aviso');
+    var zero = CQ.rasc.filter(function(i){ return !(Number(i.quantidade) > 0); });
+    if (zero.length) return mostrarAlerta('Defina a quantidade de: ' + zero.slice(0, 3).map(function(i){ return i.descricao; }).join(', ') + (zero.length > 3 ? '...' : '') + '. Se não for cotar, tire da lista.', 'aviso');
+    var btn = $('cq-n-salvar'); btn.disabled = true;
+    try {
+      if ($('cq-n-cad').checked){
+        for (var k = 0; k < CQ.rasc.length; k++){ var it = CQ.rasc[k]; if (it.produto_id) continue;
+          var rp = await sb().from('cotacao_produtos').insert([{ nome: it.descricao, codigo: it.codigo || null, categoria: it.categoria || null, unidade: it.unidade || 'Unidade', empresa: empresaAtual(), criado_por: autor() }]).select('id');
+          if (rp.data && rp.data[0]) it.produto_id = rp.data[0].id; }
+      }
+      var r = await sb().from('cotacoes').insert([{ titulo: tit, empresa: empresaAtual(), observacao: $('cq-n-obs').value.trim() || null, prazo_resposta: $('cq-n-prazo').value || null, criado_por: autor() }]).select('id');
+      if (r.error) throw r.error; var id = r.data && r.data[0] && r.data[0].id; if (!id) throw new Error('o banco não gravou a cotação');
+      var linhas = CQ.rasc.map(function(i, ordem){ return { cotacao_id: id, produto_id: i.produto_id || null, codigo: i.codigo || null, categoria: i.categoria || null, descricao: i.descricao, unidade: i.unidade || null, quantidade: Number(i.quantidade), observacao: i.observacao || null, ordem: ordem }; });
+      var ri = await sb().from('cotacao_itens').insert(linhas).select('id');
+      if (ri.error) throw ri.error;
+      fechar('cq-m-nova'); mostrarAlerta('Cotação criada! Agora escolha os fornecedores.', 'sucesso'); CQ_abrir(id);
+    } catch(e){ mostrarAlerta('Erro ao criar a cotação: ' + (e.message || e), 'erro'); btn.disabled = false; }
+  };
+
+  // ---------- Detalhe ----------
+  window.CQ_abrir = async function(id){
+    var raiz = $('cq-raiz'); raiz.innerHTML = '<p style="padding:30px;"><i class="fa-solid fa-spinner fa-spin"></i> Carregando cotação...</p>';
+    try {
+      var rc = await sb().from('cotacoes').select('*').eq('id', id).single(); if (rc.error) throw rc.error;
+      var ri = await sb().from('cotacao_itens').select('*').eq('cotacao_id', id).order('ordem'); if (ri.error) throw ri.error;
+      var rv = await sb().from('cotacao_convites').select('*').eq('cotacao_id', id).order('criado_em'); if (rv.error) throw rv.error;
+      var ids = (rv.data || []).map(function(c){ return c.id; }), ci = [], rs = [];
+      if (ids.length){
+        var a = await sb().from('cotacao_convite_itens').select('*').in('convite_id', ids); if (a.error) throw a.error; ci = a.data || [];
+        var b = await sb().from('cotacao_respostas').select('*').in('convite_id', ids); if (b.error) throw b.error; rs = b.data || [];
+      }
+      CQ.cur = { cot: rc.data, itens: ri.data || [], convites: rv.data || [], ci: ci, resp: rs }; CQ.aba = 'detalhe'; renderDetalhe();
+    } catch(e){ CQ.aba = 'cotacoes'; CQ.cur = null; mostrarAlerta('Erro ao abrir: ' + (e.message || e), 'erro'); window.carregarCotacoes(); }
+  };
+  function urlConvite(c){ return new URL('cotacao.html', location.href).href.split('?')[0] + '?t=' + c.token; }
+  function respDe(convId, itemId){ return CQ.cur.resp.find(function(r){ return r.convite_id === convId && r.item_id === itemId; }); }
+  function itensDoConvite(convId){ var s = {}; CQ.cur.ci.forEach(function(x){ if (x.convite_id === convId) s[x.item_id] = 1; }); return CQ.cur.itens.filter(function(i){ return s[i.id]; }); }
+
+  function renderDetalhe(){
+    var raiz = $('cq-raiz'), d = CQ.cur, c = d.cot, enc = c.status === 'encerrada';
+    var h = '<div style="display:flex;align-items:center;gap:8px;font-size:.85rem;color:var(--cor-texto-secundario);margin-bottom:12px;"><a style="color:var(--cor-acento);cursor:pointer;font-weight:700;" onclick="CQ_aba(\'cotacoes\')"><i class="fa-solid fa-arrow-left"></i> Cotações</a></div>'
+      + '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;margin-bottom:16px;"><div><h2 style="margin:0;">'+esc(c.titulo)+'</h2>'
+      + '<div style="font-size:.8rem;color:var(--cor-texto-secundario);margin-top:4px;">'+d.itens.length+' itens · criada em '+fmtData(c.criado_em)+(c.prazo_resposta ? ' · responder até '+fmtData(c.prazo_resposta) : '')+' · <b style="color:'+(enc ? '#94a3b8' : '#2ecc71')+';">'+(enc ? 'Encerrada' : 'Aberta')+'</b></div></div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn-export" onclick="CQ_excel()"><i class="fa-solid fa-file-excel"></i> Baixar Excel</button>'
+      + '<button class="btn-export" onclick="CQ_abrir(\''+c.id+'\')"><i class="fa-solid fa-rotate"></i> Atualizar respostas</button>'
+      + '<button class="btn-export" onclick="CQ_alternar()">'+(enc ? 'Reabrir cotação' : 'Encerrar cotação')+'</button>'
+      + '<button class="btn-export" style="color:#e74c3c;" onclick="CQ_excluirCot()" title="Excluir cotação"><i class="fa-solid fa-trash"></i></button></div></div>';
+    // Fornecedores
+    h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0 10px;"><h3 style="margin:0;font-size:1.02rem;">Fornecedores</h3>'
+      + (enc ? '' : '<button class="btn-export" style="background:#27ae60;color:#fff;" onclick="CQ_novoConvite()"><i class="fa-solid fa-paper-plane"></i> Enviar para fornecedor</button>') + '</div>';
+    if (!d.convites.length) h += '<p style="padding:18px;text-align:center;color:var(--cor-texto-secundario);border:1px dashed var(--cor-borda);border-radius:12px;">Nenhum fornecedor ainda. Clique em "Enviar para fornecedor".</p>';
+    else {
+      h += '<div style="'+WRAP+'"><table style="width:100%;border-collapse:collapse;min-width:720px;"><thead><tr><th style="'+TH+'">Fornecedor</th><th style="'+TH+'">Itens</th><th style="'+TH+'">Situação</th><th style="'+TH+'">Enviar / link</th><th style="'+TH+'"></th></tr></thead><tbody>';
+      d.convites.forEach(function(v){
+        var n = itensDoConvite(v.id).length, ok = v.status === 'respondida';
+        h += '<tr><td style="'+TD+'"><b>'+esc(v.fornecedor_nome)+'</b><div style="font-size:.72rem;opacity:.65;">'+esc([v.contato_whatsapp, v.contato_email].filter(Boolean).join(' · '))+'</div></td><td style="'+TD+'">'+n+' de '+d.itens.length+'</td>'
+          + '<td style="'+TD+'">'+(ok ? '<span style="color:#2ecc71;font-weight:700;"><i class="fa-solid fa-circle-check"></i> Respondeu</span><div style="font-size:.72rem;opacity:.7;">'+fmtDH(v.respondido_em)+'</div>' : '<span style="color:#f59e0b;font-weight:700;"><i class="fa-regular fa-clock"></i> Aguardando</span>'+(v.enviado_em ? '<div style="font-size:.72rem;opacity:.7;">enviado '+fmtDH(v.enviado_em)+'</div>' : '<div style="font-size:.72rem;opacity:.7;">ainda não enviado</div>'))+'</td>'
+          + '<td style="'+TD+'white-space:nowrap;"><button class="btn-export" onclick="CQ_enviar(\''+v.id+'\',\'wa\')" title="Abrir o WhatsApp com a mensagem pronta"><i class="fa-brands fa-whatsapp" style="color:#25d366;"></i> WhatsApp</button> '
+          + '<button class="btn-export" onclick="CQ_enviar(\''+v.id+'\',\'email\')" title="Abrir o e-mail com a mensagem pronta"><i class="fa-solid fa-envelope"></i> E-mail</button> '
+          + '<button class="btn-export" onclick="CQ_copiar(\''+v.id+'\')" title="Copiar o link"><i class="fa-solid fa-link"></i></button></td>'
+          + '<td style="'+TD+'"><button class="btn-export" style="color:#e74c3c;" onclick="CQ_removerConvite(\''+v.id+'\')" title="Remover este fornecedor da cotação"><i class="fa-solid fa-xmark"></i></button></td></tr>';
+      });
+      h += '</tbody></table></div>';
+    }
+    // Comparativo
+    h += '<h3 style="margin:24px 0 10px;font-size:1.02rem;">Comparativo de preços</h3>' + comparativoHtml();
+    raiz.innerHTML = h;
+  }
+
+  // Menor preço por item entre os fornecedores que responderam
+  function calcularComparativo(){
+    var d = CQ.cur, resp = d.convites.filter(function(v){ return v.status === 'respondida'; });
+    var linhas = d.itens.map(function(it){
+      var cel = resp.map(function(v){
+        var pedido = d.ci.some(function(x){ return x.convite_id === v.id && x.item_id === it.id; });
+        var r = respDe(v.id, it.id);
+        return { v: v, pedido: pedido, r: r, valor: (r && !r.indisponivel && r.valor_unitario != null) ? Number(r.valor_unitario) : null, nao: !!(r && r.indisponivel) };
+      });
+      var vals = cel.map(function(x){ return x.valor; }).filter(function(x){ return x != null; });
+      return { it: it, cel: cel, min: vals.length ? Math.min.apply(null, vals) : null };
+    });
+    var totais = resp.map(function(v, k){ var t = 0, n = 0, pedidos = 0; linhas.forEach(function(l){ var c = l.cel[k]; if (c.pedido) pedidos++; if (c.valor != null){ t += c.valor * Number(l.it.quantidade || 0); n++; } }); return { v: v, total: t, cotados: n, pedidos: pedidos }; });
+    var melhor = linhas.reduce(function(s, l){ return s + (l.min != null ? l.min * Number(l.it.quantidade || 0) : 0); }, 0);
+    return { resp: resp, linhas: linhas, totais: totais, melhor: melhor };
+  }
+  function comparativoHtml(){
+    var cp = calcularComparativo();
+    if (!cp.resp.length) return '<p style="padding:20px;text-align:center;color:var(--cor-texto-secundario);border:1px dashed var(--cor-borda);border-radius:12px;">Quando um fornecedor responder, o comparativo aparece aqui. Use "Atualizar respostas" para buscar as novas.</p>';
+    var h = '<div style="'+WRAP+'"><table style="width:100%;border-collapse:collapse;min-width:'+(380 + cp.resp.length * 170)+'px;"><thead><tr><th style="'+TH+'">Item</th><th style="'+TH+'">Qtd.</th>'
+      + cp.resp.map(function(v){ return '<th style="'+TH+'">'+esc(v.fornecedor_nome)+'</th>'; }).join('') + '</tr></thead><tbody>';
+    cp.linhas.forEach(function(l){
+      h += '<tr><td style="'+TD+'"><b>'+esc(l.it.descricao)+'</b><div style="font-size:.72rem;opacity:.6;">'+esc([l.it.codigo, l.it.categoria].filter(Boolean).join(' · '))+'</div></td><td style="'+TD+'white-space:nowrap;">'+qtdFmt(l.it.quantidade)+' '+esc(l.it.unidade||'')+'</td>';
+      l.cel.forEach(function(c){
+        var melhor = c.valor != null && c.valor === l.min && l.cel.filter(function(x){ return x.valor === l.min; }).length >= 1;
+        if (!c.pedido) h += '<td style="'+TD+'opacity:.4;text-align:center;">não enviado</td>';
+        else if (c.nao) h += '<td style="'+TD+'opacity:.6;">não tem</td>';
+        else if (c.valor == null) h += '<td style="'+TD+'opacity:.5;">sem resposta</td>';
+        else h += '<td style="'+TD+(melhor ? 'background:rgba(46,204,113,.16);' : '')+'"><b style="'+(melhor ? 'color:#2ecc71;' : '')+'">'+money(c.valor)+'</b>'+(melhor ? ' <i class="fa-solid fa-arrow-down" style="color:#2ecc71;font-size:.7rem;" title="Menor preço"></i>' : '')
+          + '<div style="font-size:.72rem;opacity:.7;">total '+money(c.valor * Number(l.it.quantidade||0))+'</div>'+(c.r && c.r.marca ? '<div style="font-size:.72rem;opacity:.7;">'+esc(c.r.marca)+'</div>' : '')+(c.r && c.r.observacao ? '<div style="font-size:.72rem;opacity:.7;font-style:italic;">'+esc(c.r.observacao)+'</div>' : '')+'</td>';
+      });
+      h += '</tr>';
+    });
+    h += '<tr style="background:var(--cor-header-tabela);"><td style="'+TD+'font-weight:800;" colspan="2">Total do que cada um cotou</td>' + cp.totais.map(function(t){ return '<td style="'+TD+'font-weight:800;">'+money(t.total)+'<div style="font-size:.72rem;font-weight:400;opacity:.7;">'+t.cotados+' de '+t.pedidos+' itens</div></td>'; }).join('') + '</tr>';
+    [['Prazo de entrega','prazo_entrega'],['Condição de pagamento','condicao_pagamento'],['Frete','frete'],['Validade da proposta','validade_proposta'],['Observações','obs_geral']].forEach(function(p){
+      if (!cp.resp.some(function(v){ return v[p[1]]; })) return;
+      h += '<tr><td style="'+TD+'opacity:.8;" colspan="2">'+p[0]+'</td>' + cp.resp.map(function(v){ return '<td style="'+TD+'font-size:.8rem;">'+esc(v[p[1]] || '-')+'</td>'; }).join('') + '</tr>';
+    });
+    h += '</tbody></table></div><div style="margin-top:10px;font-size:.84rem;color:var(--cor-texto-secundario);">Comprando o <b style="color:#2ecc71;">menor preço de cada item</b> (mesmo de fornecedores diferentes) o total seria <b style="color:var(--cor-texto-principal);">'+money(cp.melhor)+'</b>. Itens sem nenhum preço ficam de fora dessa conta.</div>';
+    return h;
+  }
+
+  // ---------- Enviar para fornecedor ----------
+  window.CQ_novoConvite = async function(){
+    var d = CQ.cur;
+    var rf = await sb().from('financeiro_fornecedores').select('id, nome').order('nome');
+    var forn = rf.data || [], emp = empresaAtual(); CQ._forn = forn;
+    var porCat = {}; d.itens.forEach(function(i){ var k = i.categoria || 'Sem categoria'; (porCat[k] = porCat[k] || []).push(i); });
+    var itensHtml = Object.keys(porCat).map(function(cat){
+      return '<div style="margin-bottom:8px;"><div style="font-size:.74rem;font-weight:800;text-transform:uppercase;opacity:.65;margin-bottom:3px;">'+esc(cat)+'</div>'
+        + porCat[cat].map(function(i){ return '<label style="display:flex;gap:8px;align-items:center;font-size:.84rem;padding:2px 0;"><input type="checkbox" class="cq-c-item" value="'+i.id+'" checked> '+esc(i.descricao)+' <span style="opacity:.6;">('+qtdFmt(i.quantidade)+' '+esc(i.unidade||'')+')</span></label>'; }).join('') + '</div>';
+    }).join('');
+    modal('cq-m-conv', '<div style="font-size:1.1rem;font-weight:800;margin-bottom:12px;"><i class="fa-solid fa-paper-plane" style="color:var(--cor-acento);"></i> Enviar para fornecedor</div>'
+      + '<label style="font-size:.78rem;">Fornecedor cadastrado</label><select id="cq-c-forn" class="modern-input" style="width:100%;margin-bottom:8px;" onchange="CQ_escolheuForn()"><option value="">— digitar um fornecedor novo —</option>'+forn.map(function(f){ return '<option value="'+f.id+'">'+esc(f.nome)+'</option>'; }).join('')+'</select>'
+      + '<label style="font-size:.78rem;">Nome do fornecedor *</label><input id="cq-c-nome" class="modern-input" style="width:100%;margin-bottom:10px;">'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><div><label style="font-size:.78rem;">WhatsApp (com DDD)</label><input id="cq-c-wa" class="modern-input" style="width:100%;margin-bottom:10px;" placeholder="(19) 99999-9999"></div>'
+      + '<div><label style="font-size:.78rem;">E-mail</label><input id="cq-c-mail" type="email" class="modern-input" style="width:100%;margin-bottom:10px;"></div></div>'
+      + '<div style="display:flex;justify-content:space-between;align-items:center;margin:4px 0 6px;"><b style="font-size:.88rem;">Itens que este fornecedor vai cotar</b><span style="font-size:.78rem;"><a style="cursor:pointer;color:var(--cor-acento);" onclick="CQ_marcarItens(true)">todos</a> · <a style="cursor:pointer;color:var(--cor-acento);" onclick="CQ_marcarItens(false)">nenhum</a></span></div>'
+      + '<div style="max-height:260px;overflow:auto;border:1px solid var(--cor-borda);border-radius:10px;padding:10px;margin-bottom:6px;">'+itensHtml+'</div>'
+      + '<div style="font-size:.76rem;opacity:.7;margin-bottom:14px;">O fornecedor só vai ver os itens marcados aqui.</div>'
+      + '<div style="display:flex;gap:8px;justify-content:flex-end;"><button class="btn-export" onclick="document.getElementById(\'cq-m-conv\').remove()">Cancelar</button><button class="btn-export" id="cq-c-salvar" style="background:#27ae60;color:#fff;" onclick="CQ_salvarConvite()">Criar link</button></div>', 600);
+  };
+  window.CQ_marcarItens = function(v){ document.querySelectorAll('.cq-c-item').forEach(function(x){ x.checked = v; }); };
+  window.CQ_escolheuForn = async function(){
+    var id = $('cq-c-forn').value; if (!id) return;
+    var f = (CQ._forn || []).find(function(x){ return x.id === id; }); if (f) $('cq-c-nome').value = f.nome;
+    var r = await sb().from('cotacao_convites').select('contato_whatsapp, contato_email').eq('fornecedor_id', id).order('criado_em', { ascending: false }).limit(1);
+    if (r.data && r.data[0]){ if (!$('cq-c-wa').value) $('cq-c-wa').value = r.data[0].contato_whatsapp || ''; if (!$('cq-c-mail').value) $('cq-c-mail').value = r.data[0].contato_email || ''; }
+  };
+  window.CQ_salvarConvite = async function(){
+    var nome = $('cq-c-nome').value.trim(); if (!nome) return mostrarAlerta('Informe o nome do fornecedor.', 'aviso');
+    var marcados = Array.prototype.slice.call(document.querySelectorAll('.cq-c-item')).filter(function(x){ return x.checked; }).map(function(x){ return x.value; });
+    if (!marcados.length) return mostrarAlerta('Marque pelo menos um item para este fornecedor.', 'aviso');
+    var btn = $('cq-c-salvar'); btn.disabled = true;
+    try {
+      var r = await sb().from('cotacao_convites').insert([{ cotacao_id: CQ.cur.cot.id, fornecedor_id: $('cq-c-forn').value || null, fornecedor_nome: nome, contato_whatsapp: $('cq-c-wa').value.trim() || null, contato_email: $('cq-c-mail').value.trim() || null }]).select('id');
+      if (r.error) throw r.error; var id = r.data && r.data[0] && r.data[0].id; if (!id) throw new Error('o banco não gravou o convite');
+      var ri = await sb().from('cotacao_convite_itens').insert(marcados.map(function(i){ return { convite_id: id, item_id: i }; })).select('item_id');
+      if (ri.error) throw ri.error;
+      fechar('cq-m-conv'); mostrarAlerta('Link criado. Use os botões WhatsApp ou E-mail.', 'sucesso'); await CQ_abrir(CQ.cur.cot.id);
+    } catch(e){ mostrarAlerta('Erro: ' + (e.message || e), 'erro'); btn.disabled = false; }
+  };
+  function textoConvite(v){
+    var c = CQ.cur.cot;
+    return 'Olá, ' + v.fornecedor_nome + '! Tudo bem?\n\nGostaríamos de uma cotação de preços' + (c.empresa ? ' (' + c.empresa + ')' : '') + ': ' + c.titulo + '.\n'
+      + 'Para responder, é só abrir o link abaixo e preencher o valor de cada item' + (c.prazo_resposta ? ' até ' + fmtData(c.prazo_resposta) : '') + ':\n\n' + urlConvite(v) + '\n\nObrigado!';
+  }
+  window.CQ_enviar = async function(id, canal){
+    var v = CQ.cur.convites.find(function(x){ return x.id === id; }); if (!v) return;
+    var texto = textoConvite(v);
+    if (canal === 'wa'){
+      var tel = String(v.contato_whatsapp || '').replace(/\D/g, '');
+      if (tel && tel.length <= 11) tel = '55' + tel;
+      window.open('https://wa.me/' + tel + '?text=' + encodeURIComponent(texto), '_blank', 'noopener');
+    } else {
+      window.location.href = 'mailto:' + encodeURIComponent(v.contato_email || '') + '?subject=' + encodeURIComponent('Cotação de preços - ' + CQ.cur.cot.titulo) + '&body=' + encodeURIComponent(texto);
+    }
+    var r = await sb().from('cotacao_convites').update({ enviado_em: new Date().toISOString(), canal_envio: canal === 'wa' ? 'whatsapp' : 'email' }).eq('id', id).select('id');
+    if (!r.error && r.data && r.data.length){ v.enviado_em = new Date().toISOString(); v.canal_envio = canal; renderDetalhe(); }
+  };
+  window.CQ_copiar = async function(id){
+    var v = CQ.cur.convites.find(function(x){ return x.id === id; }); if (!v) return;
+    try { await navigator.clipboard.writeText(urlConvite(v)); mostrarAlerta('Link copiado.', 'sucesso'); } catch(e){ window.prompt('Copie o link:', urlConvite(v)); }
+  };
+  window.CQ_removerConvite = async function(id){
+    var v = CQ.cur.convites.find(function(x){ return x.id === id; }); if (!v) return;
+    if (!(await window.mostrarConfirmacao('Remover <b>'+esc(v.fornecedor_nome)+'</b> desta cotação?<br><br>O link dele deixa de funcionar e as respostas dele somem desta cotação.', 'Remover fornecedor', 'Remover', 'fa-xmark'))) return;
+    var r = await sb().from('cotacao_convites').delete().eq('id', id).select('id');
+    if (r.error || !r.data || !r.data.length) return mostrarAlerta('Não consegui remover.', 'erro');
+    mostrarAlerta('Fornecedor removido.', 'sucesso'); CQ_abrir(CQ.cur.cot.id);
+  };
+  window.CQ_alternar = async function(){
+    var c = CQ.cur.cot, novo = c.status === 'encerrada' ? 'aberta' : 'encerrada';
+    var r = await sb().from('cotacoes').update({ status: novo }).eq('id', c.id).select('id');
+    if (r.error || !r.data || !r.data.length) return mostrarAlerta('Não consegui alterar a situação.', 'erro');
+    mostrarAlerta(novo === 'encerrada' ? 'Cotação encerrada: os fornecedores não conseguem mais responder.' : 'Cotação reaberta.', 'sucesso'); CQ_abrir(c.id);
+  };
+  window.CQ_excluirCot = async function(){
+    var c = CQ.cur.cot;
+    if (!(await window.mostrarConfirmacao('Excluir a cotação <b>'+esc(c.titulo)+'</b> com todos os fornecedores e respostas?<br><br><b>Não dá para desfazer.</b> Baixe o Excel antes se quiser guardar.'))) return;
+    var r = await sb().from('cotacoes').delete().eq('id', c.id).select('id');
+    if (r.error || !r.data || !r.data.length) return mostrarAlerta('Não consegui excluir.', 'erro');
+    mostrarAlerta('Cotação excluída.', 'sucesso'); CQ_aba('cotacoes');
+  };
+
+  // ---------- Excel (mesmo estilo da planilha HMA + aba de comparativo) ----------
+  window.CQ_excel = async function(){
+    if (typeof ExcelJS === 'undefined') return mostrarAlerta('Biblioteca de Excel não carregou. Recarregue a página.', 'erro');
+    var cp = calcularComparativo(), c = CQ.cur.cot;
+    var wb = new ExcelJS.Workbook(), AZ = 'FF0F766E', CZ = 'FFF1F5F9', VD = 'FFDCFCE7';
+    var borda = { top:{style:'thin',color:{argb:'FFCBD5E1'}}, left:{style:'thin',color:{argb:'FFCBD5E1'}}, bottom:{style:'thin',color:{argb:'FFCBD5E1'}}, right:{style:'thin',color:{argb:'FFCBD5E1'}} };
+    var cab = function(ws, linha, n){ for (var k = 1; k <= n; k++){ var x = ws.getRow(linha).getCell(k); x.font = { bold:true, color:{argb:'FFFFFFFF'} }; x.fill = { type:'pattern', pattern:'solid', fgColor:{argb:AZ} }; x.alignment = { vertical:'middle', horizontal:'center', wrapText:true }; x.border = borda; } };
+    // Aba 1: pedido com o menor preço de cada item
+    var w1 = wb.addWorksheet('Pedido (menor preço)');
+    w1.mergeCells('A1:I1'); w1.getCell('A1').value = 'COTAÇÃO — ' + c.titulo.toUpperCase(); w1.getCell('A1').font = { bold:true, size:14, color:{argb:'FFFFFFFF'} }; w1.getCell('A1').fill = { type:'pattern', pattern:'solid', fgColor:{argb:AZ} }; w1.getCell('A1').alignment = { horizontal:'center' };
+    w1.mergeCells('A2:I2'); w1.getCell('A2').value = (c.empresa ? c.empresa + ' | ' : '') + 'Gerada em ' + new Date().toLocaleDateString('pt-BR') + ' | Menor valor unitário entre os fornecedores que responderam'; w1.getCell('A2').alignment = { horizontal:'center' }; w1.getCell('A2').font = { italic:true, color:{argb:'FF64748B'} };
+    var h1 = ['Código','Categoria','Descrição do Material','Unidade','Qtd. Solicitada','Menor Valor Unit. (R$)','Valor Total (R$)','Fornecedor (menor preço)','Observações']; w1.getRow(4).values = h1; cab(w1, 4, h1.length);
+    var r = 5;
+    cp.linhas.forEach(function(l){
+      var forn = '', obs = '';
+      if (l.min != null){ var g = l.cel.find(function(x){ return x.valor === l.min; }); forn = g ? g.v.fornecedor_nome : ''; obs = g && g.r && g.r.marca ? g.r.marca : ''; } else obs = 'Sem preço';
+      w1.getRow(r).values = [l.it.codigo || '', l.it.categoria || '', l.it.descricao, l.it.unidade || '', Number(l.it.quantidade || 0), l.min, l.min != null ? { formula: 'E'+r+'*F'+r, result: l.min * Number(l.it.quantidade||0) } : null, forn, obs];
+      w1.getRow(r).eachCell({ includeEmpty:true }, function(x, n){ if (n <= 9){ x.border = borda; if (n === 6 || n === 7) x.numFmt = '"R$" #,##0.00'; } });
+      r++;
+    });
+    w1.getRow(r).getCell(6).value = 'TOTAL'; w1.getRow(r).getCell(6).font = { bold:true }; w1.getRow(r).getCell(7).value = { formula: 'SUM(G5:G'+(r-1)+')', result: cp.melhor }; w1.getRow(r).getCell(7).numFmt = '"R$" #,##0.00'; w1.getRow(r).getCell(7).font = { bold:true };
+    [12,22,38,12,14,20,18,30,24].forEach(function(wd, k){ w1.getColumn(k+1).width = wd; });
+    // Aba 2: comparativo lado a lado
+    var w2 = wb.addWorksheet('Comparativo');
+    var cols = ['Código','Categoria','Item','Unidade','Qtd.']; cp.resp.forEach(function(v){ cols.push(v.fornecedor_nome + ' - Unit. (R$)'); cols.push(v.fornecedor_nome + ' - Total (R$)'); });
+    w2.getRow(1).values = cols; cab(w2, 1, cols.length);
+    cp.linhas.forEach(function(l, i){
+      var row = [l.it.codigo || '', l.it.categoria || '', l.it.descricao, l.it.unidade || '', Number(l.it.quantidade || 0)];
+      l.cel.forEach(function(x){ row.push(x.valor != null ? x.valor : (x.nao ? 'não tem' : '')); row.push(x.valor != null ? x.valor * Number(l.it.quantidade||0) : ''); });
+      w2.getRow(i + 2).values = row;
+      w2.getRow(i + 2).eachCell({ includeEmpty:true }, function(x, n){ if (n <= cols.length){ x.border = borda; if (n > 5) x.numFmt = '"R$" #,##0.00'; } });
+      l.cel.forEach(function(x, k){ if (x.valor != null && x.valor === l.min){ w2.getRow(i + 2).getCell(6 + k * 2).fill = { type:'pattern', pattern:'solid', fgColor:{argb:VD} }; w2.getRow(i + 2).getCell(7 + k * 2).fill = { type:'pattern', pattern:'solid', fgColor:{argb:VD} }; } });
+    });
+    var lt = cp.linhas.length + 2, rowT = ['','','TOTAL COTADO','','']; cp.totais.forEach(function(t){ rowT.push(''); rowT.push(t.total); }); w2.getRow(lt).values = rowT;
+    w2.getRow(lt).eachCell({ includeEmpty:true }, function(x, n){ if (n <= cols.length){ x.font = { bold:true }; x.fill = { type:'pattern', pattern:'solid', fgColor:{argb:CZ} }; x.border = borda; if (n > 5) x.numFmt = '"R$" #,##0.00'; } });
+    var extra = lt + 2;
+    [['Prazo de entrega','prazo_entrega'],['Condição de pagamento','condicao_pagamento'],['Frete','frete'],['Validade da proposta','validade_proposta'],['Observações','obs_geral']].forEach(function(p){
+      var linha = ['','',p[0],'','']; cp.resp.forEach(function(v){ linha.push(v[p[1]] || ''); linha.push(''); }); w2.getRow(extra++).values = linha;
+    });
+    [12,22,38,12,10].forEach(function(wd, k){ w2.getColumn(k+1).width = wd; }); for (var k = 6; k <= cols.length; k++) w2.getColumn(k).width = 20;
+    w1.views = [{ state:'frozen', ySplit:4 }]; w2.views = [{ state:'frozen', ySplit:1, xSplit:3 }];
+    var buf = await wb.xlsx.writeBuffer(), a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    a.download = 'Cotacao_' + c.titulo.replace(/[^\w\-]+/g, '_').slice(0, 50) + '.xlsx'; document.body.appendChild(a); a.click(); setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    if (!cp.resp.length) mostrarAlerta('Planilha gerada, mas ainda sem respostas de fornecedores.', 'aviso');
+  };
+})();
+</script>
 
 <script defer src="menu-icones.js?v=2"></script>
 <script defer src="calendario-soul.js?v=1"></script>
