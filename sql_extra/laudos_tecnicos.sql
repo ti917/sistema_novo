@@ -6,7 +6,7 @@ create table if not exists public.laudos_tecnicos (
   unidade_id uuid not null,
   unidade_nome text,
   empresa text,
-  tipo text not null check (tipo in ('PCMSO','LTCAT','PGR')),
+  tipo text not null check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE')),
   vigencia_inicio date,
   vigencia_fim date,
   arquivo_url text not null,
@@ -33,4 +33,14 @@ create policy "laudos_admin_update" on public.laudos_tecnicos for update to auth
 drop policy if exists "laudos_admin_delete" on public.laudos_tecnicos;
 create policy "laudos_admin_delete" on public.laudos_tecnicos for delete to authenticated
   using (exists (select 1 from public.perfis p where p.id = auth.uid() and p.perfil = 'Admin'));
+notify pgrst, 'reload schema';
+
+
+-- 04/12/2026: novo tipo INSALUBRIDADE. So AMPLIA a lista aceita (laudos ja salvos continuam validos).
+alter table public.laudos_tecnicos drop constraint if exists laudos_tecnicos_tipo_check;
+alter table public.laudos_tecnicos add constraint laudos_tecnicos_tipo_check check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE'));
+notify pgrst, 'reload schema';
+
+-- 04/12/2026: marca o laudo ANTIGO que foi substituido por um arquivo novo (fica guardado em "Anteriores guardados").
+alter table public.laudos_tecnicos add column if not exists substituido_em timestamptz;
 notify pgrst, 'reload schema';

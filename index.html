@@ -13544,7 +13544,7 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
 </style>
 <div class="glass-card">
     <h3 style="margin-bottom:6px; color:#20c997;"><i class="fa-solid fa-file-medical"></i> Laudos Técnicos</h3>
-    <p style="margin:0 0 18px; font-size:.85rem; color:var(--cor-texto-secundario);">PCMSO, LTCAT e PGR de cada unidade, com a vigência de cada um. Área de informação exclusiva do RH (Admin) — os Gestores não têm acesso.</p>
+    <p style="margin:0 0 18px; font-size:.85rem; color:var(--cor-texto-secundario);">PCMSO, LTCAT, PGR e Insalubridade de cada unidade, com a vigência de cada um. Área de informação exclusiva do RH (Admin) — os Gestores não têm acesso.</p>
     <div id="lz-raiz"></div>
 </div>
 </section>
@@ -104364,7 +104364,7 @@ window.trocarSubAbaPatrimonio = function(subaba) {
 
 // --- Inicialização ao entrar na aba "Patrimônios" ---
 // =========================================================================
-// ===== LAUDOS TÉCNICOS (PCMSO / LTCAT / PGR) por unidade — SÓ ADMIN (04/12/2026) =====
+// ===== LAUDOS TÉCNICOS (PCMSO / LTCAT / PGR / Insalubridade) por unidade — SÓ ADMIN (04/12/2026) =====
 // Uma "pasta" por unidade; cada laudo tem tipo, vigência (início + prazo → fim) e arquivo.
 // Tabela: public.laudos_tecnicos (sql_extra/laudos_tecnicos.sql). Nada é apagado do storage.
 // =========================================================================
@@ -104372,9 +104372,10 @@ window._lz = { unidades: [], laudos: [], unidadeAberta: null, busca: '', filtro:
 window.LZ_TIPOS = {
     PCMSO: { nome: 'PCMSO', desc: 'Programa de Controle Médico de Saúde Ocupacional', cor: '#20c997' },
     LTCAT: { nome: 'LTCAT', desc: 'Laudo Técnico das Condições Ambientais do Trabalho', cor: '#4fc3f7' },
-    PGR:   { nome: 'PGR',   desc: 'Programa de Gerenciamento de Riscos', cor: '#ffb300' }
+    PGR:   { nome: 'PGR',   desc: 'Programa de Gerenciamento de Riscos', cor: '#ffb300' },
+    INSALUBRIDADE: { nome: 'Insalubridade', desc: 'Laudo de Insalubridade (adicional de insalubridade)', cor: '#ff7043' }
 };
-window.LZ_ALERTA_DIAS = 60;
+window.LZ_ALERTA_DIAS = 30; // avisa a partir de 30 dias antes de vencer (faixa no topo do RH + selo na pasta)
 window.lzEsc = function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
 window.lzData = function(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
 window.lzFmt = function(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? (m[3] + '/' + m[2] + '/' + m[1]) : ''; };
@@ -104430,7 +104431,7 @@ window.inicializarTelaLaudos = async function() {
         if (ru.error) throw ru.error;
         if (rl.error) throw rl.error;
         _lz.unidades = ru.data || []; _lz.laudos = rl.data || []; _lz.carregado = true;
-        lzRenderizar();
+        lzRenderizar(); lzAtualizarFaixa();
     } catch (e) {
         console.error('[Laudos]', e);
         raiz.innerHTML = '<div style="padding:24px; color:#e74c3c;"><i class="fa-solid fa-triangle-exclamation"></i> Não consegui carregar os laudos: ' + lzEsc(e.message || e) + (/laudos_tecnicos/i.test(e.message || '') ? '<br><small>A tabela ainda não existe no banco (rodar sql_extra/laudos_tecnicos.sql).</small>' : '') + '</div>';
@@ -104440,10 +104441,69 @@ window.inicializarTelaLaudos = async function() {
 window.lzUltimoPorTipo = function(unidadeId, tipo) {
     const lista = _lz.laudos.filter(function(l) { return l.unidade_id === unidadeId && l.tipo === tipo; });
     if (!lista.length) return null;
-    lista.sort(function(a, b) { return String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
+    lista.sort(function(a, b) { return (a.substituido_em ? 1 : 0) - (b.substituido_em ? 1 : 0) || String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
     return lista[0];
 };
 window.lzRenderizar = function() { if (_lz.unidadeAberta) lzRenderPasta(); else lzRenderUnidades(); };
+
+// ---- Faixa fixa no TOPO do sistema (só Admin): laudo vencido ou vencendo em até LZ_ALERTA_DIAS dias ----
+// Fica lá até o laudo novo ser anexado (o laudo "atual" de cada unidade+tipo passa a ser o novo, com vigência em dia).
+window.lzItensEmAlerta = function(laudos, unidades) {
+    const ativas = {}; (unidades || []).forEach(function(u) { ativas[u.id] = u.ativo !== false; });
+    const grupos = {};
+    (laudos || []).forEach(function(l) { if (ativas[l.unidade_id] === false) return; (grupos[l.unidade_id + '|' + l.tipo] = grupos[l.unidade_id + '|' + l.tipo] || []).push(l); });
+    const itens = [];
+    Object.keys(grupos).forEach(function(k) {
+        const lista = grupos[k].slice().sort(function(a, b) { return (a.substituido_em ? 1 : 0) - (b.substituido_em ? 1 : 0) || String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
+        const atual = lista[0]; if (!atual || atual.substituido_em || !atual.vigencia_fim) return;
+        const hoje = new Date(); const h = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate());
+        const fim = lzData(atual.vigencia_fim); if (!fim) return;
+        const d = lzDias(h, fim);
+        if (d <= LZ_ALERTA_DIAS) itens.push({ unidadeId: atual.unidade_id, unidade: atual.unidade_nome || '—', tipo: atual.tipo, dias: d, fim: atual.vigencia_fim });
+    });
+    return itens.sort(function(a, b) { return a.dias - b.dias; });
+};
+window.lzAtualizarFaixa = async function() {
+    try {
+        if (!lzSomenteAdmin()) { const f0 = document.getElementById('aviso-laudos-vencendo'); if (f0) f0.remove(); window.recalcularOffsetAvisos && window.recalcularOffsetAvisos(); return; }
+        const [ru, rl] = await Promise.all([
+            supabaseClient.from('unidades_oficiais').select('id, nome, ativo'),
+            supabaseClient.from('laudos_tecnicos').select('id, unidade_id, unidade_nome, tipo, vigencia_fim, criado_em, substituido_em')
+        ]);
+        if (ru.error || rl.error) return; // tabela ainda nao existe / sem permissao: sem faixa
+        const itens = window.lzItensEmAlerta(rl.data, ru.data);
+        let f = document.getElementById('aviso-laudos-vencendo');
+        if (!itens.length) { if (f) f.remove(); window.recalcularOffsetAvisos && window.recalcularOffsetAvisos(); return; }
+        const venc = itens.filter(function(i) { return i.dias < 0; }), alerta = itens.filter(function(i) { return i.dias >= 0; });
+        const cor = venc.length ? 'background: var(--cor-perigo, #dc3545); color: #fff;' : 'background: #ff9800; color: #000;';
+        const txtDias = function(i) { return i.dias < 0 ? 'venceu há ' + lzPlural(-i.dias, 'dia', 'dias') : (i.dias === 0 ? 'vence HOJE' : 'faltam ' + lzPlural(i.dias, 'dia', 'dias')); };
+        const lista = itens.slice(0, 4).map(function(i) { return '<span style="display:inline-block; margin:2px 8px; padding:2px 10px; border-radius:20px; background:rgba(0,0,0,.18);"><b>' + lzEsc(i.tipo === 'INSALUBRIDADE' ? 'Insalubridade' : i.tipo) + '</b> — ' + lzEsc(i.unidade) + ': ' + txtDias(i) + ' (' + lzFmt(i.fim) + ')</span>'; }).join('');
+        const mais = itens.length > 4 ? ' <span>+ ' + (itens.length - 4) + ' outro(s)</span>' : '';
+        const resumo = (venc.length ? '<b>' + lzPlural(venc.length, 'laudo vencido', 'laudos vencidos') + '</b>' : '') + (venc.length && alerta.length ? ' e ' : '') + (alerta.length ? '<b>' + lzPlural(alerta.length, 'laudo vencendo', 'laudos vencendo') + '</b>' : '');
+        const html = '<i class="fa-solid fa-triangle-exclamation"></i> Laudos Técnicos: ' + resumo + '.<div style="margin-top:3px;">' + lista + mais + '</div><div style="font-size:.74rem; font-weight:600; opacity:.9; margin-top:2px;">Anexe o laudo novo (com a nova vigência) para tirar este aviso · clique para abrir os Laudos Técnicos</div>';
+        if (!f) {
+            f = document.createElement('div'); f.id = 'aviso-laudos-vencendo'; f.setAttribute('role', 'alert');
+            f.onclick = function() { const b = document.querySelector('.nav-btn[data-target="tela-laudos"]'); if (b) b.click(); };
+            document.body.appendChild(f);
+        }
+        f.style.cssText = 'position: fixed; top: 0; left: 0; width: 100%; box-sizing: border-box; text-align: center; padding: 8px 12px; font-weight: bold; z-index: 10000; font-size: 0.88rem; box-shadow: 0 4px 10px rgba(0,0,0,0.25); cursor: pointer; ' + cor;
+        f.innerHTML = html;
+        window.recalcularOffsetAvisos && window.recalcularOffsetAvisos();
+    } catch (e) { console.warn('[Laudos] faixa:', e); }
+};
+// Arranque: assim que houver um Admin logado, confere; depois reconfere a cada 6 h (o aviso muda com o passar dos dias).
+(function() {
+    let iniciado = false;
+    const t = setInterval(function() {
+        if (iniciado) return;
+        if (typeof usuarioAtual !== 'undefined' && usuarioAtual && usuarioAtual.perfil === 'Admin' && typeof supabaseClient !== 'undefined') {
+            iniciado = true; clearInterval(t);
+            setTimeout(function() { window.lzAtualizarFaixa(); }, 1500);
+            setInterval(function() { window.lzAtualizarFaixa(); }, 6 * 3600 * 1000);
+        }
+    }, 3000);
+})();
+
 
 window.lzRenderUnidades = function() {
     const raiz = document.getElementById('lz-raiz');
@@ -104524,16 +104584,16 @@ window.lzRenderPasta = function() {
     Object.keys(LZ_TIPOS).forEach(function(t) {
         const T = LZ_TIPOS[t];
         const lista = _lz.laudos.filter(function(l) { return l.unidade_id === u.id && l.tipo === t; })
-            .sort(function(a, b) { return String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
+            .sort(function(a, b) { return (a.substituido_em ? 1 : 0) - (b.substituido_em ? 1 : 0) || String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
         html += '<div class="lz-secao" style="--lz-cor:' + T.cor + ';"><div class="lz-secao-head"><span class="lz-tag">' + t + '</span><span class="lz-secao-desc">' + T.desc + '</span><span class="lz-secao-n">' + lzPlural(lista.length, 'laudo', 'laudos') + '</span></div>';
         if (!lista.length) html += '<div class="lz-vazio" style="padding:16px;">Nenhum ' + t + ' anexado para esta unidade.</div>';
-        lista.forEach(function(l, idx) {
+        const lzCard = function(l, atual) {
             const est = lzEstado(l);
-            const vcls = est.k === 'sem' ? '' : ' v-' + (est.k === 'semfim' ? 'ok' : est.cls);
-            const atual = idx === 0;
-            html += '<div class="lz-card' + vcls + '">'
+            const vcls = (atual && est.k !== 'sem') ? ' v-' + (est.k === 'semfim' ? 'ok' : est.cls) : '';
+            const arq = l.substituido_em ? ' <span class="lz-atual" style="background:rgba(148,163,184,.2); color:#94a3b8;">arquivo substituído em ' + new Date(l.substituido_em).toLocaleDateString('pt-BR') + '</span>' : (atual ? ' <span class="lz-atual">mais recente</span>' : ' <span class="lz-atual" style="background:rgba(148,163,184,.2); color:#94a3b8;">anterior</span>');
+            return '<div class="lz-card' + vcls + '"' + (atual ? '' : ' style="opacity:.85;"') + '>'
                 + '<div class="lz-card-ic"><i class="fa-solid fa-file-pdf"></i></div>'
-                + '<div style="flex:1; min-width:0;"><div class="lz-card-nome">' + lzEsc(l.nome_arquivo_original || (t + ' — ' + u.nome)) + (atual ? ' <span class="lz-atual">mais recente</span>' : '') + '</div>'
+                + '<div style="flex:1; min-width:0;"><div class="lz-card-nome">' + lzEsc(l.nome_arquivo_original || (t + ' — ' + u.nome)) + arq + '</div>'
                 + lzBlocoVigencia(l)
                 + (l.observacao ? '<div class="lz-obs"><i class="fa-regular fa-note-sticky"></i> ' + lzEsc(l.observacao) + '</div>' : '')
                 + '<div class="lz-meta"><i class="fa-regular fa-clock"></i> enviado por ' + lzEsc(l.criado_por_nome || '—') + ' em ' + new Date(l.criado_em).toLocaleDateString('pt-BR') + (Array.isArray(l.historico) && l.historico.length ? ' · ' + lzPlural(l.historico.length, 'alteração', 'alterações') + ' no histórico' : '') + '</div></div>'
@@ -104542,7 +104602,14 @@ window.lzRenderPasta = function() {
                 + '<button type="button" class="btn-secondary lz-btn" onclick="lzAbrirModal(\'' + l.id + '\')" title="Editar vigência, observação ou trocar arquivo"><i class="fa-solid fa-pen"></i></button>'
                 + '<button type="button" class="btn-secondary lz-btn lz-btn-del" onclick="lzExcluir(\'' + l.id + '\')" title="Remover da lista (o arquivo continua guardado)"><i class="fa-solid fa-trash"></i></button>'
                 + '</div></div>';
-        });
+        };
+        if (lista.length) html += lzCard(lista[0], true);
+        if (lista.length > 1) {
+            const aberto = _lz.anterioresAbertos && _lz.anterioresAbertos[u.id + '|' + t] ? ' open' : '';
+            html += '<details class="lz-anteriores"' + aberto + ' ontoggle="(window._lz.anterioresAbertos = window._lz.anterioresAbertos || {})[\'' + u.id + '|' + t + '\'] = this.open" style="margin-top:8px;">'
+                + '<summary style="cursor:pointer; font-size:.82rem; font-weight:700; padding:8px 4px; color:var(--cor-texto-secundario);"><i class="fa-solid fa-box-archive" style="margin-right:6px;"></i>Anteriores guardados (' + (lista.length - 1) + ') — ver ' + t + ' antigos</summary>'
+                + lista.slice(1).map(function(l) { return lzCard(l, false); }).join('') + '</details>';
+        }
         html += '</div>';
     });
     raiz.innerHTML = html;
@@ -104577,14 +104644,79 @@ window.lzAbrirModal = function(idLaudo, unidadePre) {
         + '<div id="lz-m-dica" style="font-size:.74rem; opacity:.75; padding-bottom:12px;">Informe o início e o prazo: o fim é calculado sozinho (o dia do início não conta).</div></div>'
         + '<div id="lz-m-aviso" style="font-size:.76rem; color:#f59e0b; min-height:14px; margin-top:4px;"></div>'
         + '<label style="' + lab + '">Arquivo ' + (l ? '<span style="font-weight:400; opacity:.7;">(deixe em branco para manter o atual)</span>' : '*') + ' <span style="font-weight:400; opacity:.7;">— PDF, Word ou imagem, até 15 MB</span></label>'
-        + '<input type="file" id="lz-m-arquivo" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png" style="' + est + ' padding-top:9px;">'
-        + (l ? '<div style="font-size:.74rem; margin-top:6px; color:var(--cor-texto-secundario);">Atual: <a href="' + lzEsc(l.arquivo_url) + '" target="_blank" rel="noopener" style="color:#4fc3f7;">' + lzEsc(l.nome_arquivo_original || 'abrir arquivo') + '</a>. Ao trocar, o arquivo antigo continua guardado no histórico.</div>' : '')
+        + '<input type="file" id="lz-m-arquivo" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png" style="' + est + ' padding-top:9px;" onchange="lzLerClara()">'
+        + '<div id="lz-m-clara" style="margin-top:8px; font-size:.78rem; line-height:1.5;"></div>'
+        + (l ? '<div style="font-size:.74rem; margin-top:6px; color:var(--cor-texto-secundario);">Atual: <a href="' + lzEsc(l.arquivo_url) + '" target="_blank" rel="noopener" style="color:#4fc3f7;">' + lzEsc(l.nome_arquivo_original || 'abrir arquivo') + '</a>. Ao trocar, o arquivo antigo fica guardado em "Anteriores guardados" desta pasta.</div>' : '')
         + '<label style="' + lab + '">Observação <span style="font-weight:400; opacity:.7;">(opcional)</span></label><textarea id="lz-m-obs" rows="2" maxlength="500" style="' + est + ' height:auto; padding:10px;">' + lzEsc(l ? (l.observacao || '') : '') + '</textarea>'
         + '<div id="lz-m-prog" style="display:none; margin-top:10px; font-size:.8rem; color:#20c997;"><i class="fa-solid fa-spinner fa-spin"></i> Salvando...</div>'
         + '<div style="display:flex; gap:8px; margin-top:16px;"><button type="button" class="btn-secondary" style="flex:1; height:42px;" onclick="document.getElementById(\'lz-modal\').remove()">Cancelar</button>'
         + '<button type="button" class="btn-primary" id="lz-m-salvar" style="flex:1.5; height:42px;" onclick="lzSalvar()"><i class="fa-solid fa-floppy-disk"></i> ' + (l ? 'Salvar alterações' : 'Anexar laudo') + '</button></div>'
         + '</div></div>');
     lzConferir();
+};
+
+// ---- Leitura da Clara (Edge Function gemini-ocr-laudo): sugere tipo, unidade e vigência; o RH confere ----
+window._lzClara = null;
+window.lzLerClara = async function() {
+    const inp = document.getElementById('lz-m-arquivo'), box = document.getElementById('lz-m-clara'); if (!inp || !box) return;
+    const f = (inp.files || [])[0]; window._lzClara = null;
+    if (!f) { box.innerHTML = ''; return; }
+    const ext = (f.name.split('.').pop() || '').toLowerCase();
+    if (['pdf', 'jpg', 'jpeg', 'png'].indexOf(ext) < 0) { box.innerHTML = '<span style="color:#f59e0b;">A Clara lê PDF ou imagem (JPG/PNG). Para Word, preencha a vigência manualmente.</span>'; return; }
+    if (f.size > 10 * 1024 * 1024) { box.innerHTML = '<span style="color:#f59e0b;">Arquivo acima de 10 MB: a Clara não lê. Preencha a vigência manualmente.</span>'; return; }
+    const mime = ext === 'pdf' ? 'application/pdf' : (ext === 'png' ? 'image/png' : 'image/jpeg');
+    box.innerHTML = '<span style="color:#4fc3f7;"><i class="fa-solid fa-spinner fa-spin"></i> A Clara está lendo o laudo...</span>';
+    try {
+        const b64 = await new Promise(function(ok, no) { const fr = new FileReader(); fr.onload = function() { ok(String(fr.result).split(',')[1]); }; fr.onerror = function() { no(new Error('Não consegui abrir o arquivo.')); }; fr.readAsDataURL(f); });
+        const ret = await supabaseClient.functions.invoke('gemini-ocr-laudo', { body: { arquivos: [{ base64Puro: b64, mimeType: mime }], contexto: { unidades_cadastradas: _lz.unidades.map(function(u) { return u.nome; }) } } });
+        if (ret.error) {
+            let st = 0; try { st = ret.error.context && ret.error.context.status; } catch (e) {}
+            if (st === 404 || /not found|failed to send|FunctionsFetchError/i.test(String(ret.error.message || ''))) throw new Error('A leitura da Clara para laudos ainda não foi ativada no servidor. Preencha a vigência manualmente.');
+            let msg = ''; try { const j = await ret.error.context.json(); msg = j && j.erro; } catch (e2) {}
+            throw new Error(msg || 'A Clara não conseguiu ler agora. Tente de novo em instantes.');
+        }
+        const d = ret.data; if (!d || d.erro) throw new Error((d && d.erro) || 'A Clara não devolveu nada.');
+        window._lzClara = d; lzAplicarClara(false);
+    } catch (e) {
+        console.warn('[Laudos] Clara:', e);
+        box.innerHTML = '<span style="color:#f59e0b;"><i class="fa-solid fa-triangle-exclamation"></i> ' + lzEsc(e.message || e) + '</span>';
+    }
+};
+// sobrescrever=false: só preenche o que está vazio. true: usa as datas lidas mesmo se já havia algo.
+window.lzAplicarClara = function(sobrescrever) {
+    const d = window._lzClara, box = document.getElementById('lz-m-clara'); if (!d || !box) return;
+    const el = function(id) { return document.getElementById(id); };
+    const linhas = [], avisos = (d.alertas || []).slice();
+    const tipoSel = el('lz-m-tipo'), uniSel = el('lz-m-unidade'), ini = el('lz-m-ini'), fim = el('lz-m-fim'), prazo = el('lz-m-prazo'), prazoU = el('lz-m-prazo-u');
+    if (d.tipo_documento && LZ_TIPOS[d.tipo_documento]) {
+        if (tipoSel && (!tipoSel.value || sobrescrever)) tipoSel.value = d.tipo_documento;
+        linhas.push('Tipo: <b>' + lzEsc(LZ_TIPOS[d.tipo_documento].nome) + '</b>');
+        if (tipoSel && tipoSel.value && tipoSel.value !== d.tipo_documento) avisos.push('Você escolheu ' + (LZ_TIPOS[tipoSel.value] ? LZ_TIPOS[tipoSel.value].nome : tipoSel.value) + ', mas o documento parece ser ' + LZ_TIPOS[d.tipo_documento].nome + '. Confira.');
+    }
+    if (d.unidade_sugerida) {
+        const u = _lz.unidades.find(function(x) { return x.nome === d.unidade_sugerida; });
+        if (u) {
+            if (uniSel && (!uniSel.value || sobrescrever)) uniSel.value = u.id;
+            linhas.push('Unidade: <b>' + lzEsc(u.nome) + '</b>');
+            if (uniSel && uniSel.value && uniSel.value !== u.id) avisos.push('O laudo parece ser de "' + u.nome + '", mas a unidade escolhida é outra. Confira antes de salvar.');
+        }
+    } else if (d.unidade_nome_no_documento) { linhas.push('Local no documento: <b>' + lzEsc(d.unidade_nome_no_documento) + '</b> (não achei igual no sistema: escolha a unidade)'); }
+    let vig = '';
+    if (d.vigencia_inicio) { if (ini && (!ini.value || sobrescrever)) ini.value = d.vigencia_inicio; vig += 'início <b>' + lzFmt(d.vigencia_inicio) + '</b>'; }
+    else if (d.data_elaboracao) { vig += 'elaborado em <b>' + lzFmt(d.data_elaboracao) + '</b>'; }
+    if (d.vigencia_fim) { if (fim && (!fim.value || sobrescrever)) fim.value = d.vigencia_fim; vig += (vig ? ', ' : '') + 'fim <b>' + lzFmt(d.vigencia_fim) + '</b>'; }
+    else if (d.prazo_valor && d.prazo_unidade) {
+        if (prazo && prazoU && (!prazo.value || sobrescrever)) { prazo.value = d.prazo_valor; prazoU.value = d.prazo_unidade; if (!fim.value || sobrescrever) { fim.value = ''; } lzPrazo(); }
+        vig += (vig ? ', ' : '') + 'prazo <b>' + d.prazo_valor + ' ' + d.prazo_unidade + '</b> (o fim é calculado)';
+    }
+    if (vig) linhas.push('Vigência: ' + vig);
+    if (d.responsavel_tecnico) linhas.push('Responsável: ' + lzEsc(d.responsavel_tecnico));
+    lzConferir();
+    box.innerHTML = '<div style="padding:10px 12px; border-radius:10px; background:rgba(79,195,247,.1); border:1px solid rgba(79,195,247,.35);">'
+        + '<div style="font-weight:700; color:#4fc3f7; margin-bottom:4px;"><i class="fa-solid fa-wand-magic-sparkles"></i> A Clara leu o laudo — confira antes de salvar</div>'
+        + (linhas.length ? linhas.join('<br>') : 'Não consegui identificar tipo, unidade nem vigência neste arquivo. Preencha manualmente.')
+        + avisos.map(function(a) { return '<div style="color:#f59e0b; margin-top:4px;"><i class="fa-solid fa-triangle-exclamation"></i> ' + lzEsc(a) + '</div>'; }).join('')
+        + '<div style="margin-top:6px;"><button type="button" class="btn-secondary" style="height:32px; padding:0 12px; font-size:.76rem;" onclick="lzAplicarClara(true)" title="Troca o que já está preenchido pelo que a Clara leu">Usar tudo o que a Clara leu</button></div></div>';
 };
 window.lzConferir = function() {
     const i = (document.getElementById('lz-m-ini') || {}).value, f = (document.getElementById('lz-m-fim') || {}).value, av = document.getElementById('lz-m-aviso');
@@ -104647,10 +104779,22 @@ window.lzSalvar = async function() {
             if (r.error) throw r.error;
             if (!r.data || !r.data.length) throw new Error('O banco não gravou a alteração (sem permissão?). Nada foi alterado.');
             const ix = _lz.laudos.findIndex(function(x) { return x.id === id; }); _lz.laudos[ix] = r.data[0];
+            if (url) {
+                // O arquivo que foi substituído continua guardado como laudo "anterior" (com a vigência e os dados que ele tinha)
+                const ra = await supabaseClient.from('laudos_tecnicos').insert({
+                    unidade_id: atual.unidade_id, unidade_nome: atual.unidade_nome, empresa: atual.empresa || null, tipo: atual.tipo,
+                    vigencia_inicio: atual.vigencia_inicio, vigencia_fim: atual.vigencia_fim, observacao: atual.observacao,
+                    arquivo_url: atual.arquivo_url, nome_arquivo_original: atual.nome_arquivo_original, tamanho_bytes: atual.tamanho_bytes,
+                    criado_por: atual.criado_por, criado_por_nome: atual.criado_por_nome, criado_em: atual.criado_em, substituido_em: agora,
+                    historico: [{ acao: 'arquivado', por: autor, em: agora, motivo: 'arquivo substituído por um novo' }]
+                }).select('*').single();
+                if (ra.error) { console.warn('[Laudos] não consegui arquivar o antigo:', ra.error); mostrarAlerta('Laudo atualizado, mas não consegui guardar o arquivo antigo como "anterior" (ele continua no histórico do laudo).', 'aviso'); }
+                else _lz.laudos.push(ra.data);
+            }
         }
         document.getElementById('lz-modal').remove();
         mostrarAlerta(id ? 'Laudo atualizado!' : 'Laudo anexado na pasta da unidade!', 'sucesso');
-        lzRenderizar();
+        lzRenderizar(); lzAtualizarFaixa();
     } catch (e) {
         console.error('[Laudos] salvar:', e);
         mostrarAlerta('Erro ao salvar o laudo: ' + (e.message || e), 'erro');
@@ -104667,7 +104811,7 @@ window.lzExcluir = async function(id) {
         if (r.error) throw r.error;
         if (!r.data || !r.data.length) throw new Error('O banco não removeu o laudo (sem permissão?).');
         _lz.laudos = _lz.laudos.filter(function(x) { return x.id !== id; });
-        mostrarAlerta('Laudo removido da lista.', 'sucesso'); lzRenderizar();
+        mostrarAlerta('Laudo removido da lista.', 'sucesso'); lzRenderizar(); lzAtualizarFaixa();
     } catch (e) { mostrarAlerta('Erro ao remover: ' + (e.message || e), 'erro'); }
 };
 
