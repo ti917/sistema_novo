@@ -47,3 +47,23 @@ notify pgrst, 'reload schema';
 
 -- 04/12/2026: corrige o tipo de unidade_id (era uuid, mas unidades_oficiais.id e numero). Tabela estava vazia.
 -- (ja executado no Supabase) alter table public.laudos_tecnicos alter column unidade_id type text using unidade_id::text;
+
+
+-- 04/12/2026: "esta unidade nao precisa deste laudo" (sai da contagem de "Faltando laudo"). SO CRIA tabela nova; nao mexe em nada existente.
+-- Desfazer: drop table public.laudos_dispensas;
+create table if not exists public.laudos_dispensas (
+  id uuid primary key default gen_random_uuid(),
+  unidade_id text not null,
+  unidade_nome text,
+  tipo text not null check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE')),
+  criado_por uuid,
+  criado_por_nome text,
+  criado_em timestamptz not null default now(),
+  unique (unidade_id, tipo)
+);
+alter table public.laudos_dispensas enable row level security;
+drop policy if exists "laudos_disp_admin_all" on public.laudos_dispensas;
+create policy "laudos_disp_admin_all" on public.laudos_dispensas for all to authenticated
+  using (exists (select 1 from public.perfis p where p.id = auth.uid() and p.perfil = 'Admin'))
+  with check (exists (select 1 from public.perfis p where p.id = auth.uid() and p.perfil = 'Admin'));
+notify pgrst, 'reload schema';

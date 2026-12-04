@@ -104371,7 +104371,7 @@ window.trocarSubAbaPatrimonio = function(subaba) {
 // Uma "pasta" por unidade; cada laudo tem tipo, vigência (início + prazo → fim) e arquivo.
 // Tabela: public.laudos_tecnicos (sql_extra/laudos_tecnicos.sql). Nada é apagado do storage.
 // =========================================================================
-window._lz = { unidades: [], laudos: [], unidadeAberta: null, busca: '', filtro: 'todas', carregado: false };
+window._lz = { unidades: [], laudos: [], dispensas: [], unidadeAberta: null, busca: '', filtro: 'todas', carregado: false };
 window.LZ_TIPOS = {
     PCMSO: { nome: 'PCMSO', desc: 'Programa de Controle Médico de Saúde Ocupacional', cor: '#20c997' },
     LTCAT: { nome: 'LTCAT', desc: 'Laudo Técnico das Condições Ambientais do Trabalho', cor: '#4fc3f7' },
@@ -104427,10 +104427,12 @@ window.inicializarTelaLaudos = async function() {
     if (!lzSomenteAdmin()) { raiz.innerHTML = '<div style="padding:30px; text-align:center; color:var(--cor-texto-secundario);">Esta área é exclusiva do RH (Admin).</div>'; return; }
     raiz.innerHTML = '<div style="padding:30px; text-align:center; color:var(--cor-texto-secundario);"><i class="fa-solid fa-spinner fa-spin"></i> Carregando laudos...</div>';
     try {
-        const [ru, rl] = await Promise.all([
+        const [ru, rl, rd] = await Promise.all([
             supabaseClient.from('unidades_oficiais').select('id, nome, empresa, ativo').order('nome'),
-            supabaseClient.from('laudos_tecnicos').select('*').order('criado_em', { ascending: false })
+            supabaseClient.from('laudos_tecnicos').select('*').order('criado_em', { ascending: false }),
+            supabaseClient.from('laudos_dispensas').select('*') // "unidade não precisa deste laudo" (se a tabela ainda não existir, segue sem dispensas)
         ]);
+        _lz.dispensas = rd.error ? [] : (rd.data || []).map(function(d) { return Object.assign({}, d, { unidade_id: String(d.unidade_id) }); });
         if (ru.error) throw ru.error;
         if (rl.error) throw rl.error;
         _lz.unidades = (ru.data || []).map(function(u) { return Object.assign({}, u, { id: String(u.id) }); }); _lz.laudos = (rl.data || []).map(function(l) { return Object.assign({}, l, { unidade_id: String(l.unidade_id) }); }); _lz.carregado = true; // ids como texto (unidades_oficiais.id é número; laudos_tecnicos.unidade_id é texto)
@@ -104440,6 +104442,7 @@ window.inicializarTelaLaudos = async function() {
         raiz.innerHTML = '<div style="padding:24px; color:#e74c3c;"><i class="fa-solid fa-triangle-exclamation"></i> Não consegui carregar os laudos: ' + lzEsc(e.message || e) + (/laudos_tecnicos/i.test(e.message || '') ? '<br><small>A tabela ainda não existe no banco (rodar sql_extra/laudos_tecnicos.sql).</small>' : '') + '</div>';
     }
 };
+window.lzDispensa = function(unidadeId, tipo) { return _lz.dispensas.find(function(d) { return d.unidade_id === unidadeId && d.tipo === tipo; }) || null; };
 // Último laudo de cada tipo da unidade (o de maior fim; sem datas, o mais recente enviado)
 window.lzUltimoPorTipo = function(unidadeId, tipo) {
     const lista = _lz.laudos.filter(function(l) { return l.unidade_id === unidadeId && l.tipo === tipo; });
@@ -104516,8 +104519,9 @@ window.lzRenderUnidades = function() {
     const info = unidades.map(function(u) {
         const porTipo = {}; let venc = 0, alerta = 0, falta = 0;
         Object.keys(LZ_TIPOS).forEach(function(t) {
-            const l = lzUltimoPorTipo(u.id, t); const est = l ? lzEstado(l) : null; porTipo[t] = { l: l, est: est };
-            if (!l) falta++; else if (est.k === 'venc') venc++; else if (est.k === 'alerta') alerta++;
+            const l = lzUltimoPorTipo(u.id, t); const est = l ? lzEstado(l) : null; const disp = !l && !!lzDispensa(u.id, t); porTipo[t] = { l: l, est: est, disp: disp };
+            if (disp) { /* unidade não precisa deste laudo: não conta como faltando */ }
+            else if (!l) falta++; else if (est.k === 'venc') venc++; else if (est.k === 'alerta') alerta++;
         });
         return { u: u, porTipo: porTipo, venc: venc, alerta: alerta, falta: falta };
     });
@@ -104547,9 +104551,9 @@ window.lzRenderUnidades = function() {
                 + '<div class="lz-un-sub">' + (empresas.size > 1 && i.u.empresa ? lzEsc(i.u.empresa) + ' · ' : '') + lzPlural(qtd, 'laudo', 'laudos') + (i.u.ativo === false ? ' · unidade desativada' : '') + '</div></div></div>'
                 + '<div class="lz-pills">';
             Object.keys(LZ_TIPOS).forEach(function(t) {
-                const p = i.porTipo[t]; const c = p.est ? (p.est.k === 'semfim' ? 'ok' : (p.est.cls || 'sem')) : 'falta';
-                const txt = p.est ? p.est.curto : 'Sem laudo';
-                const ic = p.est ? p.est.icone : 'fa-circle-minus';
+                const p = i.porTipo[t]; const c = p.est ? (p.est.k === 'semfim' ? 'ok' : (p.est.cls || 'sem')) : (p.disp ? 'sem' : 'falta');
+                const txt = p.est ? p.est.curto : (p.disp ? 'Não precisa' : 'Sem laudo');
+                const ic = p.est ? p.est.icone : (p.disp ? 'fa-ban' : 'fa-circle-minus');
                 html += '<div class="lz-pill c-' + c + '"><b>' + t + '</b><span><i class="fa-solid ' + ic + '"></i> ' + lzEsc(txt) + '</span></div>';
             });
             html += '</div></div>';
@@ -104583,13 +104587,18 @@ window.lzRenderPasta = function() {
     if (!u) { _lz.unidadeAberta = null; return lzRenderUnidades(); }
     let html = '<div class="lz-crumb"><a onclick="lzFecharPasta()"><i class="fa-solid fa-house"></i> Laudos</a> <span>/</span> <b>' + lzEsc(u.nome) + '</b></div>'
         + '<div class="lz-topo"><div style="font-size:.85rem; color:var(--cor-texto-secundario);">' + lzEsc(u.empresa || '') + (u.ativo === false ? ' · unidade desativada' : '') + '</div>'
-        + '<button type="button" class="btn-success" style="background:#20c997; color:#000; border:none; padding:10px 18px; font-weight:700;" onclick="lzAbrirModal(null, \'' + u.id + '\')"><i class="fa-solid fa-file-circle-plus"></i> Anexar Laudo nesta unidade</button></div>';
+        + '<button type="button" class="btn-success" style="background:#20c997; color:#000; border:none; padding:10px 18px; font-weight:700;" onclick="lzAbrirModal(null, \'' + u.id + '\')"><i class="fa-solid fa-file-circle-plus"></i> Anexar Laudo nesta unidade</button>'
+        + '<button type="button" class="btn-secondary" style="padding:10px 18px;" title="Marca todos os laudos que faltam como não necessários para esta unidade" onclick="lzDispensar(\'' + u.id + '\', \'todos\')"><i class="fa-solid fa-ban"></i> Esta unidade não precisa de laudos</button></div>';
     Object.keys(LZ_TIPOS).forEach(function(t) {
         const T = LZ_TIPOS[t];
         const lista = _lz.laudos.filter(function(l) { return l.unidade_id === u.id && l.tipo === t; })
             .sort(function(a, b) { return (a.substituido_em ? 1 : 0) - (b.substituido_em ? 1 : 0) || String(b.vigencia_fim || '0000').localeCompare(String(a.vigencia_fim || '0000')) || String(b.criado_em).localeCompare(String(a.criado_em)); });
         html += '<div class="lz-secao" style="--lz-cor:' + T.cor + ';"><div class="lz-secao-head"><span class="lz-tag">' + t + '</span><span class="lz-secao-desc">' + T.desc + '</span><span class="lz-secao-n">' + lzPlural(lista.length, 'laudo', 'laudos') + '</span></div>';
-        if (!lista.length) html += '<div class="lz-vazio" style="padding:16px;">Nenhum ' + t + ' anexado para esta unidade.</div>';
+        if (!lista.length) {
+            const dsp = lzDispensa(u.id, t);
+            if (dsp) html += '<div class="lz-vazio" style="padding:16px;"><i class="fa-solid fa-ban"></i> Esta unidade <b>não precisa de ' + t + '</b>' + (dsp.criado_por_nome ? ' <small>(marcado por ' + lzEsc(dsp.criado_por_nome) + ' em ' + new Date(dsp.criado_em).toLocaleDateString('pt-BR') + ')</small>' : '') + '<br><button type="button" class="btn-secondary" style="margin-top:8px;" onclick="lzReexigir(\'' + u.id + '\', \'' + t + '\')"><i class="fa-solid fa-rotate-left"></i> Voltar a exigir</button></div>';
+            else html += '<div class="lz-vazio" style="padding:16px;">Nenhum ' + t + ' anexado para esta unidade.<br><button type="button" class="btn-secondary" style="margin-top:8px;" onclick="lzDispensar(\'' + u.id + '\', \'' + t + '\')"><i class="fa-solid fa-ban"></i> Esta unidade não precisa de ' + t + '</button></div>';
+        }
         const lzCard = function(l, atual) {
             const est = lzEstado(l);
             const vcls = (atual && est.k !== 'sem') ? ' v-' + (est.k === 'semfim' ? 'ok' : est.cls) : '';
@@ -104803,6 +104812,30 @@ window.lzSalvar = async function() {
         mostrarAlerta('Erro ao salvar o laudo: ' + (e.message || e), 'erro');
         btn.disabled = false; prog.style.display = 'none';
     }
+};
+window.lzDispensar = async function(uid, tipo) {
+    if (!lzSomenteAdmin()) return;
+    const u = _lz.unidades.find(function(x) { return x.id === uid; }); if (!u) return;
+    const tipos = (tipo === 'todos' ? Object.keys(LZ_TIPOS) : [tipo]).filter(function(t) { return !lzUltimoPorTipo(uid, t) && !lzDispensa(uid, t); });
+    if (!tipos.length) { mostrarAlerta('Não há laudo faltando nesta unidade para dispensar.', 'aviso'); return; }
+    const ok = await mostrarConfirmacao('Marcar que <b>' + lzEsc(u.nome) + '</b> <b>não precisa</b> de: <b>' + tipos.join(', ') + '</b>?<br><br><small>Deixa de contar como "faltando laudo". Se um dia precisar, é só clicar em "Voltar a exigir".</small>', 'Unidade sem laudo');
+    if (!ok) return;
+    try {
+        const linhas = tipos.map(function(t) { return { unidade_id: uid, unidade_nome: u.nome, tipo: t, criado_por: (usuarioAtual && usuarioAtual.id) || null, criado_por_nome: (usuarioAtual && usuarioAtual.nome) || null }; });
+        const r = await supabaseClient.from('laudos_dispensas').upsert(linhas, { onConflict: 'unidade_id,tipo' }).select('*');
+        if (r.error) throw r.error;
+        (r.data || []).forEach(function(d) { _lz.dispensas = _lz.dispensas.filter(function(x) { return !(x.unidade_id === String(d.unidade_id) && x.tipo === d.tipo); }); _lz.dispensas.push(Object.assign({}, d, { unidade_id: String(d.unidade_id) })); });
+        mostrarAlerta('Pronto: esta unidade não precisa de ' + tipos.join(', ') + '.', 'sucesso'); lzRenderizar();
+    } catch (e) { mostrarAlerta('Erro ao salvar: ' + (e.message || e) + (/laudos_dispensas/i.test(e.message || '') ? ' (a tabela laudos_dispensas ainda não foi criada no banco)' : ''), 'erro'); }
+};
+window.lzReexigir = async function(uid, tipo) {
+    if (!lzSomenteAdmin()) return;
+    try {
+        const r = await supabaseClient.from('laudos_dispensas').delete().eq('unidade_id', uid).eq('tipo', tipo).select('id');
+        if (r.error) throw r.error;
+        _lz.dispensas = _lz.dispensas.filter(function(x) { return !(x.unidade_id === uid && x.tipo === tipo); });
+        mostrarAlerta(tipo + ' voltou a ser exigido nesta unidade.', 'sucesso'); lzRenderizar();
+    } catch (e) { mostrarAlerta('Erro: ' + (e.message || e), 'erro'); }
 };
 window.lzExcluir = async function(id) {
     if (!lzSomenteAdmin()) return;
