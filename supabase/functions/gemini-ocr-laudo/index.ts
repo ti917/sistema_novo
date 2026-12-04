@@ -7,7 +7,7 @@ const corsHeaders = {
 
 // =========================================================================
 // gemini-ocr-laudo (04/12/2026)
-// Lê um LAUDO TÉCNICO (PCMSO, LTCAT, PGR ou Laudo de Insalubridade — PDF com texto,
+// Lê um LAUDO TÉCNICO (PCMSO, LTCAT, PGR, Laudo de Insalubridade ou Laudo de Periculosidade — PDF com texto,
 // PDF escaneado ou foto) e devolve uma SUGESTÃO: tipo, unidade e vigência.
 // Esta function NÃO grava nada no banco — só lê e responde. Quem decide é o RH,
 // na tela Laudos Técnicos (index.html), que mostra o que a Clara leu pra conferir.
@@ -20,7 +20,7 @@ const MODELO_PRINCIPAL = "gemini-2.5-flash";
 const MODELO_RESERVA = "gemini-3.1-flash-lite";
 const MODELOS_PARA_TENTAR = [MODELO_PRINCIPAL, MODELO_RESERVA];
 const TAMANHO_MAX_BASE64 = 14 * 1024 * 1024; // ~10 MB de arquivo
-const TIPOS_VALIDOS = ["PCMSO", "LTCAT", "PGR", "INSALUBRIDADE"];
+const TIPOS_VALIDOS = ["PCMSO", "LTCAT", "PGR", "INSALUBRIDADE", "PERICULOSIDADE"];
 
 function resp(corpo: unknown, status = 200) {
   return new Response(JSON.stringify(corpo), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
@@ -87,13 +87,13 @@ serve(async (req) => {
       ? body.contexto.unidades_cadastradas.map((u: unknown) => String(u)).slice(0, 300) : [];
 
     const hoje = new Date().toISOString().slice(0, 10);
-    const instrucao = `Você é a Clara, assistente de RH. Leia o documento anexado: é um LAUDO TÉCNICO de saúde e segurança do trabalho do Brasil (PCMSO, LTCAT, PGR ou Laudo de Insalubridade). Responda SOMENTE com um JSON válido, sem texto fora dele.
+    const instrucao = `Você é a Clara, assistente de RH. Leia o documento anexado: é um LAUDO TÉCNICO de saúde e segurança do trabalho do Brasil (PCMSO, LTCAT, PGR, Laudo de Insalubridade ou Laudo de Periculosidade). Responda SOMENTE com um JSON válido, sem texto fora dele.
 
 Hoje é ${hoje}.
 
 Campos do JSON:
 {
-  "tipo_documento": "PCMSO" | "LTCAT" | "PGR" | "INSALUBRIDADE" | null,
+  "tipo_documento": "PCMSO" | "LTCAT" | "PGR" | "INSALUBRIDADE" | "PERICULOSIDADE" | null,
   "unidade_nome_no_documento": texto com o estabelecimento / local de trabalho / unidade que o laudo cobre (ex.: nome do hospital e cidade), ou null,
   "unidade_sugerida": o nome EXATO de uma unidade da lista abaixo que corresponde a esse local, ou null se nenhuma bater com segurança,
   "data_elaboracao": "AAAA-MM-DD" da elaboração/emissão/data do laudo, ou null,
@@ -111,7 +111,7 @@ Regras IMPORTANTES:
 - Datas sempre em AAAA-MM-DD (o documento usa DD/MM/AAAA).
 - Nos laudos da empresa normalmente NÃO vem escrita a data de fim: vem o início e um prazo (ex.: "vigência de 12 meses a partir de 05/03/2026" ou "validade de 2 anos"). Nesse caso preencha vigencia_inicio e prazo_valor/prazo_unidade (converta anos para meses: 2 anos = 24 meses) e deixe vigencia_fim null. Só preencha vigencia_fim quando o documento escrever a data final.
 - Se o documento traz só a data de elaboração e NENHUMA vigência/prazo, preencha data_elaboracao, deixe vigencia_* e prazo null e inclua o alerta "O laudo não informa a vigência".
-- tipo_documento: PCMSO = Programa de Controle Médico de Saúde Ocupacional; LTCAT = Laudo Técnico das Condições Ambientais do Trabalho; PGR = Programa de Gerenciamento de Riscos (inclui o inventário de riscos); INSALUBRIDADE = laudo/perícia de insalubridade ou periculosidade (adicional). Se não der para saber, null.
+- tipo_documento: PCMSO = Programa de Controle Médico de Saúde Ocupacional; LTCAT = Laudo Técnico das Condições Ambientais do Trabalho; PGR = Programa de Gerenciamento de Riscos (inclui o inventário de riscos); INSALUBRIDADE = laudo/perícia de insalubridade (adicional de insalubridade); PERICULOSIDADE = laudo/perícia de periculosidade (adicional de periculosidade). Se não der para saber, null.
 - Se o documento tiver vários locais/unidades, use a principal e avise em "alertas".
 
 Unidades cadastradas no sistema (para unidade_sugerida):

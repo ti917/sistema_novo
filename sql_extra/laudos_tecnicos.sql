@@ -67,3 +67,11 @@ create policy "laudos_disp_admin_all" on public.laudos_dispensas for all to auth
   using (exists (select 1 from public.perfis p where p.id = auth.uid() and p.perfil = 'Admin'))
   with check (exists (select 1 from public.perfis p where p.id = auth.uid() and p.perfil = 'Admin'));
 notify pgrst, 'reload schema';
+
+
+-- 04/12/2026: novo tipo PERICULOSIDADE. So AMPLIA a lista aceita (laudos e dispensas ja salvos continuam validos).
+alter table public.laudos_tecnicos drop constraint if exists laudos_tecnicos_tipo_check;
+alter table public.laudos_tecnicos add constraint laudos_tecnicos_tipo_check check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE','PERICULOSIDADE'));
+alter table public.laudos_dispensas drop constraint if exists laudos_dispensas_tipo_check;
+alter table public.laudos_dispensas add constraint laudos_dispensas_tipo_check check (tipo in ('PCMSO','LTCAT','PGR','INSALUBRIDADE','PERICULOSIDADE'));
+notify pgrst, 'reload schema';
