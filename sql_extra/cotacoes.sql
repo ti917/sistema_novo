@@ -117,6 +117,8 @@ begin
   if not found then return jsonb_build_object('ok', false, 'erro', 'link invalido'); end if;
   select (status = 'encerrada') into v_enc from public.cotacoes where id = v_conv.cotacao_id;
   if v_enc then return jsonb_build_object('ok', false, 'erro', 'cotacao encerrada'); end if;
+  -- Depois de enviada, a resposta fica TRAVADA (o Financeiro libera a correcao pelo sistema, voltando o convite para 'pendente').
+  if v_conv.status = 'respondida' then return jsonb_build_object('ok', false, 'erro', 'ja respondida'); end if;
   -- Regras: todo item liberado precisa de resposta (valor > 0 ou 'nao tenho'); se tem algum preco, as 4 condicoes sao obrigatorias
   select count(*) into v_falta from public.cotacao_convite_itens ci
    where ci.convite_id = v_conv.id and not exists (
