@@ -125750,6 +125750,7 @@ window.abrirDetalhesPontoDia = function(idCartao) {
         + (['entrada','ida_refeicao','volta_refeicao','saida'].some(function(k) { return window.pontoCorrecaoDoCampo(b, k); })
             ? '<button type="button" class="btn-secondary" style="height:34px; padding:0 14px; font-size:0.78rem; border-color:#ff8a65; color:#ff8a65;" onclick="window.removerTodasCorrecoesPonto(\'' + b.id + '\')"><i class="fa-solid fa-rotate-left"></i> Remover todas as correções</button>' : '')
         + '<button type="button" class="btn-secondary" style="height:34px; padding:0 14px; font-size:0.78rem;" onclick="window.abrirAuditoriaPontoDia(\'' + b.id + '\')"><i class="fa-solid fa-clipboard-list"></i> Auditoria</button>'
+        + '<button type="button" class="btn-secondary" style="height:34px; padding:0 14px; font-size:0.78rem; border-color:#25D366; color:#25D366;" onclick="window.abrirCobrancaJustificativaDia(\'' + b.id + '\')" title="Gera o PDF dos pontos deste dia e manda a ocorrência pro colaborador justificar (WhatsApp)"><i class="fa-brands fa-whatsapp"></i> Cobrar justificativa</button>'
         + '</div>'
         + '</div>'
         + '<div style="padding: 18px 24px 24px;">'
@@ -125764,6 +125765,141 @@ window.abrirDetalhesPontoDia = function(idCartao) {
     if (window.pontoMostrarReferenciaJornada) window.pontoMostrarReferenciaJornada(b, 'ref-jornada-dia');
     if (window.carregarJustificativasDiaPonto) window.carregarJustificativasDiaPonto(b);
 
+};
+
+
+// =========================================================================
+// COBRAR JUSTIFICATIVA DO DIA (pedido 07/12/2026): do modal do dia, monta a Ocorrência de Ponto sozinha —
+// gera o PDF com os pontos batidos, cria a ocorrência (status "Aguardando Colaborador", igual à cobrança manual
+// da fila) e manda o WhatsApp (template alerta_ponto_doc) com o link pro colaborador justificar.
+// =========================================================================
+window.abrirCobrancaJustificativaDia = async function(idCartao) {
+    const b = window.pontoCartoesPorId && window.pontoCartoesPorId[idCartao];
+    if (!b) { mostrarAlerta('Não encontrei os dados desse dia. Atualiza a lista e tenta de novo.', 'erro'); return; }
+    if (!b.colaborador_id || !b.data) { mostrarAlerta('Esse dia não tem colaborador/data definidos.', 'erro'); return; }
+    document.getElementById('modal-cobranca-dia')?.remove();
+
+    const esc = function(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+    const dataIso = String(b.data).slice(0, 10);
+    const dataFmt = formatarDataBR(dataIso);
+    const campos = [['entrada', 'Entrada'], ['ida_refeicao', 'Ida para Refeição'], ['volta_refeicao', 'Volta da Refeição'], ['saida', 'Saída']];
+    const faltando = campos.filter(function(c) { return !window.pontoHoraEfetiva(b, c[0]); }).map(function(c) { return c[1]; });
+
+    const checks = campos.map(function(c) {
+        return '<label style="display:flex; align-items:center; gap:8px; font-size:0.85rem; cursor:pointer;"><input type="checkbox" class="chk-cobr-dia" value="' + c[1] + '" ' + (faltando.indexOf(c[1]) >= 0 ? 'checked' : '') + '> ' + c[1] + '</label>';
+    }).join('');
+
+    document.body.insertAdjacentHTML('beforeend',
+        '<div id="modal-cobranca-dia" style="position:fixed; inset:0; background:rgba(0,10,20,0.8); z-index:107000; display:flex; align-items:center; justify-content:center; padding:20px;">'
+        + '<div class="glass-card" style="width:100%; max-width:520px; padding:24px; border:1px solid rgba(37,211,102,0.45); max-height:92vh; overflow-y:auto;">'
+        + '<h3 style="margin:0 0 4px; color:#fff;"><i class="fa-brands fa-whatsapp" style="color:#25D366;"></i> Cobrar justificativa</h3>'
+        + '<small style="color:var(--cor-texto-secundario);">' + esc(b.nome_colaborador || '-') + ' · ' + esc(b.unidade || '-') + ' · ' + dataFmt + '</small>'
+        + '<p style="font-size:0.82rem; margin:14px 0 6px;">Marque o que o colaborador precisa justificar neste dia:</p>'
+        + '<div style="display:grid; gap:8px; padding:10px 12px; border:1px solid var(--cor-borda); border-radius:10px;">' + checks + '</div>'
+        + '<div id="cobr-dia-aviso" style="margin-top:12px; font-size:0.78rem; color:var(--cor-texto-secundario);"><i class="fa-solid fa-circle-notch fa-spin"></i> Conferindo se já existe cobrança...</div>'
+        + '<p style="font-size:0.76rem; color:var(--cor-texto-secundario); margin:12px 0 0;">O sistema gera um PDF com os pontos batidos deste dia, anexa na ocorrência e manda o link no WhatsApp do colaborador.</p>'
+        + '<div style="display:flex; justify-content:flex-end; gap:10px; margin-top:18px;">'
+        + '<button type="button" class="btn-secondary" onclick="document.getElementById(\'modal-cobranca-dia\').remove()">Cancelar</button>'
+        + '<button type="button" id="btn-enviar-cobr-dia" class="btn-success" style="font-weight:bold;" disabled onclick="window.enviarCobrancaJustificativaDia(\'' + idCartao + '\')"><i class="fa-solid fa-paper-plane"></i> Gerar PDF e enviar</button>'
+        + '</div></div></div>');
+
+    // Já existe cobrança desse dia? (mesma checagem anti-duplicidade da fila)
+    try {
+        const { data: ja, error } = await supabaseClient.from('ocorrencias_ponto').select('id, status').eq('colaborador_id', b.colaborador_id).eq('data_falha', dataIso).maybeSingle();
+        if (error) throw error;
+        const av = document.getElementById('cobr-dia-aviso'); const bt = document.getElementById('btn-enviar-cobr-dia');
+        if (!av) return;
+        if (ja) {
+            av.innerHTML = '<span style="color:#ff9800;"><i class="fa-solid fa-triangle-exclamation"></i> Já existe uma ocorrência para este dia (status: <b>' + esc(ja.status || '-') + '</b>). Para reenviar o lembrete, use a aba de Justificativas.</span>';
+        } else {
+            av.innerHTML = '<span style="color:#25D366;"><i class="fa-solid fa-circle-check"></i> Nenhuma cobrança enviada para este dia ainda.</span>';
+            if (bt) bt.disabled = false;
+        }
+    } catch (e) {
+        const av = document.getElementById('cobr-dia-aviso');
+        if (av) av.innerHTML = '<span style="color:#dc3545;">Não consegui conferir as cobranças existentes: ' + esc(e.message || e) + '</span>';
+    }
+};
+
+window.enviarCobrancaJustificativaDia = async function(idCartao) {
+    const b = window.pontoCartoesPorId && window.pontoCartoesPorId[idCartao];
+    const btn = document.getElementById('btn-enviar-cobr-dia');
+    if (!b || !btn) return;
+    const erros = Array.from(document.querySelectorAll('.chk-cobr-dia:checked')).map(function(el) { return el.value; });
+    if (!erros.length) { mostrarAlerta('Marque pelo menos uma batida para justificar.', 'aviso'); return; }
+    const dataIso = String(b.data).slice(0, 10);
+    const dataFmt = formatarDataBR(dataIso);
+    const original = btn.innerHTML;
+    btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Gerando PDF e enviando...';
+    let ocorrenciaCriadaId = null;
+    try {
+        if (typeof html2pdf === 'undefined') throw new Error('O gerador de PDF ainda não carregou. Aguarde alguns segundos e tente de novo.');
+        const { data: perfil, error: errPerfil } = await supabaseClient.from('perfis').select('nome, empresa, unidade, dados_admissao').eq('id', b.colaborador_id).single();
+        if (errPerfil) throw errPerfil;
+        const fone = perfil?.dados_admissao?.telefone;
+        if (!fone) throw new Error('Este colaborador não tem telefone cadastrado no sistema.');
+        const nome = perfil.nome || b.nome_colaborador || 'Colaborador';
+        const unidade = perfil.unidade || b.unidade || '-';
+        let empresa = perfil.empresa && perfil.empresa !== 'null' ? String(perfil.empresa).split(',')[0].trim() : (usuarioAtual.empresa || '').split(',')[0].trim();
+        if (empresa === 'SOUL') empresa = 'SOUL GESTÃO';
+
+        // 1) PDF com os pontos batidos do dia (horário efetivo, já com as correções do RH)
+        const esc = function(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+        const hms = function(iso) { return iso ? new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(iso)) : null; };
+        const dsem = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'][new Date(dataIso + 'T12:00:00').getDay()];
+        const linhas = [['entrada', 'Entrada'], ['ida_refeicao', 'Ida para Refeição'], ['volta_refeicao', 'Volta da Refeição'], ['saida', 'Saída']].map(function(c) {
+            const h = hms(window.pontoHoraEfetiva(b, c[0]));
+            return '<tr><td style="padding:10px 12px; border:1px solid #cfd8dc;">' + c[1] + '</td>'
+                + '<td style="padding:10px 12px; border:1px solid #cfd8dc; text-align:center; font-weight:bold; color:' + (h ? '#1b5e20' : '#c62828') + ';">' + (h || 'Não registrada') + '</td></tr>';
+        }).join('');
+        const geradoEm = new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }).format(new Date());
+        const holder = document.createElement('div');
+        holder.style.cssText = 'position:fixed; left:-10000px; top:0; width:700px; background:#fff; color:#111; font-family:Arial, sans-serif; padding:28px;';
+        holder.innerHTML = '<div style="border-bottom:3px solid #e34812; padding-bottom:10px; margin-bottom:18px;">'
+            + '<div style="font-size:12px; color:#555;">' + esc(empresa) + '</div>'
+            + '<div style="font-size:20px; font-weight:bold;">Registro de Ponto do Dia</div></div>'
+            + '<table style="width:100%; font-size:13px; margin-bottom:16px;"><tr><td style="padding:3px 0;"><b>Colaborador:</b> ' + esc(nome) + '</td><td style="padding:3px 0;"><b>Data:</b> ' + dataFmt + ' (' + dsem + ')</td></tr>'
+            + '<tr><td style="padding:3px 0;" colspan="2"><b>Unidade:</b> ' + esc(unidade) + '</td></tr></table>'
+            + '<table style="width:100%; border-collapse:collapse; font-size:14px;"><thead><tr style="background:#eceff1;"><th style="padding:10px 12px; border:1px solid #cfd8dc; text-align:left;">Batida</th><th style="padding:10px 12px; border:1px solid #cfd8dc;">Horário registrado</th></tr></thead><tbody>' + linhas + '</tbody></table>'
+            + '<div style="margin-top:18px; padding:12px; background:#fff8e1; border:1px solid #ffe082; font-size:13px;"><b>Pendência a justificar:</b> ' + esc(erros.join(', ')) + '</div>'
+            + '<div style="margin-top:22px; font-size:11px; color:#777;">Documento gerado automaticamente pelo sistema em ' + geradoEm + '. Horários no fuso de Brasília.</div>';
+        document.body.appendChild(holder);
+        let pdfBlob;
+        try {
+            pdfBlob = await html2pdf().set({ margin: 8, image: { type: 'jpeg', quality: 0.95 }, html2canvas: { scale: 2, useCORS: true }, jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' } }).from(holder).outputPdf('blob');
+        } finally { holder.remove(); }
+        const arquivo = new File([pdfBlob], 'ponto_' + dataIso + '.pdf', { type: 'application/pdf' });
+        const caminhoBase = formatarNomePasta(empresa) + '/' + formatarNomePasta(unidade) + '/' + formatarNomePasta(nome) + '/Ocorrencias';
+        const urls = await subirDocumentos(caminhoBase, [arquivo]);
+        if (!urls || !urls.length) throw new Error('O Storage não aceitou o PDF.');
+        const linkDocumento = urls[0];
+
+        // 2) Ocorrência (mesmo formato da cobrança manual da fila)
+        const motivoFormatado = 'Faltou bater o ponto na: ' + erros.join(', ') + '. Por favor, justifique o ocorrido.';
+        const { data: nova, error: errIns } = await supabaseClient.from('ocorrencias_ponto').insert([{
+            colaborador_id: b.colaborador_id, nome: nome, empresa: empresa, unidade: unidade, data_falha: dataIso,
+            doc_rh: linkDocumento, motivo_rh: motivoFormatado, status: 'Aguardando Colaborador', criado_por: usuarioAtual.nome
+        }]).select('id').single();
+        if (errIns) throw new Error('O banco recusou a ocorrência: ' + errIns.message);
+        ocorrenciaCriadaId = nova.id;
+
+        // 3) WhatsApp com o link da justificativa
+        const payloadObj = { oc: nova.id, n: nome, u: unidade, d: dataIso, m: motivoFormatado, doc: linkDocumento, cid: b.colaborador_id };
+        const parametrosDaURL = '?p=' + btoa(encodeURIComponent(JSON.stringify(payloadObj)));
+        const ok = await enviarMensagemGraphAPI(fone, 'alerta_ponto_doc', [nome.split(' ')[0], dataFmt, motivoFormatado], linkDocumento, parametrosDaURL);
+        if (!ok) throw new Error('A ocorrência foi criada, mas o WhatsApp não saiu. Use "Reenviar lembrete" na aba de Justificativas.');
+
+        document.getElementById('modal-cobranca-dia')?.remove();
+        mostrarAlerta('Cobrança enviada! O colaborador recebeu o PDF dos pontos e o link pra justificar.', 'sucesso');
+        if (window.carregarJustificativasDiaPonto) window.carregarJustificativasDiaPonto(b);
+        if (typeof carregarJustificativasZap === 'function') carregarJustificativasZap();
+    } catch (e) {
+        console.error('Cobrar justificativa do dia:', e);
+        mostrarAlerta('Não foi possível concluir: <b>' + (e.message || e) + '</b>', 'erro');
+        // Se a ocorrência já foi criada (só o WhatsApp falhou), não deixa reenviar daqui pra não duplicar.
+        if (!ocorrenciaCriadaId) { btn.disabled = false; btn.innerHTML = original; }
+        else { btn.innerHTML = original; }
+    }
 };
 
 // AUDITORIA DO DIA: lista tudo que foi alterado naquele dia (somente leitura) — o horário original da batida,
