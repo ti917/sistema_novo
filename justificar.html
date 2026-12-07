@@ -370,6 +370,7 @@
                     <div id="selfie-aviso" class="hidden" style="font-size:0.85rem; color:#b91c1c; text-align:center; font-weight:600;"></div>
                     <button type="button" id="btn-selfie" style="width:100%; min-height:52px; border:none; border-radius:12px; background:#0ea5e9; color:#fff; font-weight:800; font-size:1rem; cursor:pointer;"><i class="fa-solid fa-camera"></i> <span id="btn-selfie-txt">Tirar selfie para assinar</span></button>
                     <input type="file" id="input-selfie" accept="image/*" capture="user" style="display:none;">
+                    <p style="font-size:0.78rem; color:#64748b; text-align:center; margin:4px 0 0; line-height:1.4;">Se a tela fechar ao abrir a câmera, é só abrir o link de novo: o que você já preencheu fica guardado.</p>
                 </div>
                 <button type="button" id="btn-selfie-remover" class="btn-clear hidden"><i class="fa-solid fa-eraser"></i> Remover selfie</button>
                 <div id="caixa-manual" class="hidden" style="margin-top:14px; padding:14px; border:2px dashed #f59e0b; border-radius:14px; background:#fffbeb;">
@@ -985,7 +986,27 @@
             cvManual.addEventListener('pointercancel', fimM);
             document.getElementById('btn-manual-limpar').addEventListener('click', () => { limparManual(); atualizarResumoPendencias(); });
         }
+        // Celular com pouca memória: decodificar a foto inteira da câmera (12–50 MP) pode derrubar o navegador. Primeiro tenta
+        // pedir a foto JÁ REDUZIDA (createImageBitmap); só se isso falhar usa o caminho antigo.
         function lerSelfieComoDataUrl(file) {
+            if (typeof createImageBitmap === 'function' && file && file.size) {
+                return createImageBitmap(file, { resizeWidth: 1024, resizeQuality: 'low' }).then((bmp) => {
+                    try {
+                        const lado = Math.min(bmp.width, bmp.height);
+                        const sx = (bmp.width - lado) / 2, sy = (bmp.height - lado) / 2;
+                        const out = Math.min(480, lado);
+                        const cv = document.createElement('canvas'); cv.width = out; cv.height = out;
+                        const c = cv.getContext('2d'); c.fillStyle = '#ffffff'; c.fillRect(0, 0, out, out);
+                        c.drawImage(bmp, sx, sy, lado, lado, 0, 0, out, out);
+                        const url = cv.toDataURL('image/jpeg', 0.72);
+                        try { if (bmp.close) bmp.close(); } catch (_c) { }
+                        return url;
+                    } catch (eB) { try { if (bmp.close) bmp.close(); } catch (_c) { } throw eB; }
+                }).catch(() => lerSelfieViaImagem(file));
+            }
+            return lerSelfieViaImagem(file);
+        }
+        function lerSelfieViaImagem(file) {
             return new Promise((resolve, reject) => {
                 const url = URL.createObjectURL(file);
                 const im = new Image();
@@ -1049,7 +1070,7 @@
             atualizarResumoPendencias();
         }
         const inputSelfie = document.getElementById('input-selfie');
-        document.getElementById('btn-selfie').addEventListener('click', () => { tirarFocoDoCampoAtivo(); mostrarAvisoSelfie(''); inputSelfie.click(); });
+        document.getElementById('btn-selfie').addEventListener('click', () => { tirarFocoDoCampoAtivo(); mostrarAvisoSelfie(''); try { if (window.__rascSalvar) window.__rascSalvar(true); } catch (_s) { } inputSelfie.click(); });
         document.getElementById('btn-selfie-remover').addEventListener('click', limparSelfie);
         inputSelfie.addEventListener('change', async () => {
             const f = inputSelfie.files && inputSelfie.files[0];
@@ -1317,11 +1338,29 @@
         // colaborador perdia tudo e tinha que refazer. Agora o que foi preenchido fica guardado neste
         // aparelho (só na aba aberta) e volta sozinho. Some depois de enviar. Qualquer erro aqui é ignorado.
         const RASC_CHAVE = 'just_rascunho_v1_' + (cId || '') + '_' + ((ocorrenciaGlobal && ocorrenciaGlobal.id) || '') + '_' + (lerParamUrl('d') || '');
-        function rascLer() { try { return JSON.parse(sessionStorage.getItem(RASC_CHAVE) || 'null'); } catch (_e) { return null; } }
-        function rascApagar() { try { sessionStorage.removeItem(RASC_CHAVE); } catch (_e) { } }
+        // Guardado no aparelho (localStorage, vale 24 h): se o celular fechar o navegador pra abrir a câmera e o WhatsApp abrir o link de novo
+        // (aba nova), o que a pessoa já preencheu continua aqui. sessionStorage só como plano B e para ler rascunhos antigos.
+        const RASC_VALIDADE_MS = 24 * 60 * 60 * 1000;
+        function rascLer() {
+            try {
+                const bruto = localStorage.getItem(RASC_CHAVE);
+                if (bruto) {
+                    const o = JSON.parse(bruto);
+                    if (o && o.r && o.t && (Date.now() - o.t) < RASC_VALIDADE_MS) return o.r;
+                    localStorage.removeItem(RASC_CHAVE);
+                }
+            } catch (_e) { }
+            try { return JSON.parse(sessionStorage.getItem(RASC_CHAVE) || 'null'); } catch (_e) { return null; }
+        }
+        function rascApagar() { try { localStorage.removeItem(RASC_CHAVE); } catch (_e) { } try { sessionStorage.removeItem(RASC_CHAVE); } catch (_e) { } }
         window.__rascApagar = rascApagar;
         let rascUltimo = '';
-        function rascSalvar() {
+        function rascGravar(r) {
+            const pacote = () => JSON.stringify({ t: Date.now(), r: r });
+            try { localStorage.setItem(RASC_CHAVE, pacote()); return; } catch (_l) { }
+            try { sessionStorage.setItem(RASC_CHAVE, JSON.stringify(r)); } catch (_s) { }
+        }
+        function rascSalvar(forcar) {
             try {
                 const d = document.getElementById('input-data-falha');
                 const r = {
@@ -1337,14 +1376,15 @@
                     passo: window.__wizPasso || 1
                 };
                 const txt = JSON.stringify(r);
-                if (txt === rascUltimo) return;
+                if (txt === rascUltimo && !forcar) return;
                 const vazio = !r.data && !r.horas.length && !r.motivo && !r.selfie && r.tipo === 'Esquecimento';
                 if (vazio) { rascUltimo = txt; return; }
-                try { sessionStorage.setItem(RASC_CHAVE, txt); }
-                catch (_q) { r.selfie = ''; sessionStorage.setItem(RASC_CHAVE, JSON.stringify(r)); } // sem espaço: guarda sem a foto
+                try { rascGravar(r); }
+                catch (_q) { r.selfie = ''; rascGravar(r); } // sem espaço: guarda sem a foto
                 rascUltimo = txt;
             } catch (_e) { }
         }
+        window.__rascSalvar = rascSalvar;
         function rascRestaurar() {
             const r = rascLer();
             if (!r) return;
