@@ -40908,7 +40908,11 @@ window.atualizarRegrasRescisao = function() {
         // do código já chama ela depois de somar os dias) só que agora é neutra — não muda
         // mais a data — pra não precisar mexer em cada lugar que a usa.
         function anteciparDiaUtil(data) {
-            return new Date(data);
+            // Recebe sempre "Último Dia + 9" (ver chamadas acima) e devolve a data FINAL de pagamento
+            // pela regra da contabilidade (e-mail de 07/12/2026) — ver window.prazoPagamentoVerbas.
+            const d = new Date(data);
+            d.setDate(d.getDate() - 9);
+            return window.prazoPagamentoVerbas(d).data;
         }
 
         // 🩹 AUTO-CORREÇÃO: alguns desligamentos do tipo "Pedido da Empresa (Antecipação
@@ -43581,6 +43585,19 @@ if (usuarioAtual && (usuarioAtual.perfil === 'Admin' || usuarioAtual.perfil === 
                     <div style="background: rgba(220, 53, 69, 0.1); border: 1px solid rgba(220, 53, 69, 0.3); padding: 8px 12px; border-radius: 8px; display: flex; align-items: center; justify-content: center; gap: 8px; color: #dc3545; font-size: 0.8rem; font-weight: bold; text-align: center;">
                         <i class="fa-regular fa-calendar-xmark"></i> Último Dia: ${ultimoDia}
                     </div>
+
+                    ${(() => {
+                        const pg = window.prazoPagamentoVerbasDeTexto(resc.ultimo_dia);
+                        if (!pg) return '';
+                        const hojeP = new Date(); hojeP.setHours(0, 0, 0, 0);
+                        const dias = Math.round((pg.data - hojeP) / 86400000);
+                        const situ = dias < 0 ? `venceu há ${-dias} dia(s)` : (dias === 0 ? 'vence HOJE' : `faltam ${dias} dia(s)`);
+                        const cor = dias < 0 ? '#dc3545' : (dias <= 2 ? '#ff9800' : '#28a745');
+                        return `<div title="${pg.motivo.replace(/"/g, '&quot;')}" style="background: ${cor}1a; border: 1px solid ${cor}66; padding: 8px 12px; border-radius: 8px; color: ${cor}; font-size: 0.78rem; font-weight: bold; text-align: center; line-height: 1.4;">
+                            <i class="fa-solid fa-money-check-dollar"></i> Pagar até: ${pg.texto}<br>
+                            <span style="font-weight: normal; font-size: 0.68rem;">${situ}${pg.antecipado ? ' · prazo legal ' + pg.textoLegal + ' (antecipado)' : ''}</span>
+                        </div>`;
+                    })()}
 
                     ${ultimoAjusteAviso ? `
                     <div style="background: rgba(139, 92, 246, 0.1); border: 1px dashed #8b5cf6; padding: 8px 12px; border-radius: 8px; color: #c4b5fd; font-size: 0.68rem; text-align: center; line-height: 1.4;">
@@ -84390,6 +84407,56 @@ window.excluirFeriadoUnidade = async function(id) {
     window.abrirFeriadosUnidade();
 };
 setTimeout(function() { try { window.carregarFeriadosUnidade(); } catch (e) {} }, 4000);
+
+
+// =========================================================================
+// 💰 PRAZO DE PAGAMENTO DAS VERBAS RESCISÓRIAS (regra da contabilidade, e-mail de 07/12/2026)
+// - Verbas: 10 dias corridos contando o Último Dia (= Último Dia + 9, igual ao resto do sistema).
+// - Salário: até o 5º dia útil do mês seguinte (sábado conta como dia útil; domingo/feriado não).
+// - Se o prazo das verbas passar do 5º dia útil (saída no fim do mês, ~25 a 31), antecipa TUDO pro 5º dia útil.
+// - Se o prazo cair em fim de semana/feriado, antecipa pro dia útil bancário anterior (seg–sex, sem feriado).
+// Recebe um Date (Último Dia). Devolve { data, dataLegal, quinto, antecipado, motivo } (tudo Date, exceto textos).
+// =========================================================================
+window.prazoPagamentoVerbas = function(ultimoDia) {
+    const D = new Date(ultimoDia.getFullYear(), ultimoDia.getMonth(), ultimoDia.getDate());
+    const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const feriadoDe = (d) => {
+        try { return !!(window.obterFeriadosNacionais(d.getFullYear())[iso(d)]); } catch (e) { return false; }
+    };
+    const diaBancario = (d) => d.getDay() !== 0 && d.getDay() !== 6 && !feriadoDe(d);
+    const anteciparBanco = (d) => { const x = new Date(d); while (!diaBancario(x)) x.setDate(x.getDate() - 1); return x; };
+
+    const prazo10 = new Date(D); prazo10.setDate(prazo10.getDate() + 9);
+
+    // 5º dia útil do mês seguinte (sábado conta; domingo e feriado não)
+    const q = new Date(D.getFullYear(), D.getMonth() + 1, 1);
+    let contados = 0;
+    while (true) {
+        if (q.getDay() !== 0 && !feriadoDe(q)) { contados++; if (contados === 5) break; }
+        q.setDate(q.getDate() + 1);
+    }
+    const quintoAjustado = anteciparBanco(q);
+
+    let final, motivo = '';
+    if (prazo10 > q) {
+        final = quintoAjustado;
+        motivo = 'Saída no fim do mês: o prazo de 10 dias passaria do 5º dia útil, então a contabilidade orienta pagar tudo (salário + verbas) até o 5º dia útil.';
+    } else {
+        final = anteciparBanco(prazo10);
+        if (final.getTime() !== prazo10.getTime()) motivo = 'O prazo caiu em fim de semana/feriado: antecipado para o dia útil bancário anterior.';
+    }
+    return { data: final, dataLegal: prazo10, quinto: quintoAjustado, antecipado: final.getTime() !== prazo10.getTime(), motivo };
+};
+
+// Aceita texto tipo "30/11/2026" ou "24/10/2026 (Sai na prática dia 17/10)" e devolve o prazo (ou null se não for data).
+window.prazoPagamentoVerbasDeTexto = function(ultimoDiaTexto) {
+    const m = String(ultimoDiaTexto || '').match(/(\d{2})\/(\d{2})\/(\d{4})/);
+    if (!m) return null;
+    const r = window.prazoPagamentoVerbas(new Date(+m[3], +m[2] - 1, +m[1]));
+    const f = (d) => `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+    r.texto = f(r.data); r.textoLegal = f(r.dataLegal);
+    return r;
+};
 
 window.obterFeriadosNacionais = function(ano) {
     const f = {};
