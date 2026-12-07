@@ -125800,6 +125800,7 @@ window.abrirCobrancaJustificativaDia = async function(idCartao) {
     if (!b.colaborador_id || !b.data) { mostrarAlerta('Esse dia não tem colaborador/data definidos.', 'erro'); return; }
     document.getElementById('modal-cobranca-dia')?.remove();
     window._cobrDiaExistente = null;
+    window._cobrDiaAnalise = null; window._cobrDiaAnalisePromise = null;
 
     const esc = function(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
     const dataIso = String(b.data).slice(0, 10);
@@ -125844,6 +125845,44 @@ window.abrirCobrancaJustificativaDia = async function(idCartao) {
         + '<button type="button" class="btn-secondary" style="height:42px; padding:0 18px; border-radius:10px;" onclick="document.getElementById(\'modal-cobranca-dia\').remove()">Cancelar</button>'
         + '<button type="button" id="btn-enviar-cobr-dia" class="btn-success" style="height:42px; padding:0 20px; border-radius:10px; font-weight:bold;" disabled onclick="window.enviarCobrancaJustificativaDia(\'' + idCartao + '\')"><i class="fa-brands fa-whatsapp"></i> Gerar imagem e enviar</button>'
         + '</div></div></div></div>');
+
+    // Descobre pelos HORÁRIOS (igual à Clara) qual batida realmente faltou: se ele esqueceu a Ida, a Volta pode ter caído no campo da Ida
+    // e a Saída no da Volta — aí o campo vazio (Saída) não é o que faltou. Só lê; o ponto do dia não é alterado. Sem certeza = regra dos campos vazios.
+    window._cobrDiaAnalisePromise = (async function() {
+        try {
+            const r = await supabaseClient.functions.invoke('whatsapp-auth', { body: { action: 'batidas_do_dia', colaboradorId: b.colaborador_id, dataFalha: dataIso } });
+            const an = r && r.data;
+            if (!an || !an.success || !an.pontoAtivo || !Array.isArray(an.faltando) || !Array.isArray(an.batidas)) return;
+            const feitas = {}; an.batidas.forEach(function(x) { feitas[x.campo] = x.hora; });
+            const linhasEl = document.querySelectorAll('#modal-cobranca-dia .cobr-dia-linha');
+            if (!linhasEl.length) return;
+            const nomes = { entrada: 'Entrada', ida_refeicao: 'Ida para Refeição', volta_refeicao: 'Volta da Refeição', saida: 'Saída' };
+            let diferente = false;
+            campos.forEach(function(c, i) {
+                const row = linhasEl[i]; if (!row) return;
+                const falta = an.faltando.indexOf(c[0]) >= 0;
+                const h = hm(feitas[c[0]] || null);
+                const original = !!window.pontoHoraEfetiva(b, c[0]);
+                if (falta === original) diferente = true; // campo preenchido mas na verdade faltou, ou vazio mas na verdade não faltou
+                const chk = row.querySelector('input.chk-cobr-dia');
+                if (chk) { chk.checked = falta; row.style.borderColor = falta ? '#25D366' : 'var(--cor-borda)'; row.style.background = falta ? 'rgba(37,211,102,0.08)' : 'rgba(255,255,255,0.03)'; }
+                const sub = row.querySelector('span[style*="flex:1"] > span:nth-child(2)');
+                if (sub) { sub.textContent = falta ? 'Sem batida do colaborador' : ('Registrada às ' + (h || '--:--')); sub.style.color = falta ? '#ffb300' : 'var(--cor-texto-secundario)'; }
+            });
+            window._cobrDiaAnalise = { dia: dataIso, feitas: feitas };
+            const faltouTxt = an.faltando.map(function(k) { return nomes[k]; }).join(', ') || 'nenhuma';
+            const lista = document.querySelector('#modal-cobranca-dia .cobr-dia-linha');
+            const caixa = lista && lista.parentElement;
+            if (caixa && !document.getElementById('cobr-dia-analise')) {
+                caixa.insertAdjacentHTML('afterend', '<div id="cobr-dia-analise" style="margin-top:10px; padding:10px 14px; border-radius:10px; font-size:0.78rem; line-height:1.45; '
+                    + (diferente ? 'background:rgba(255,152,0,0.10); border:1px solid rgba(255,152,0,0.45); color:#ffb74d;' : 'background:rgba(255,255,255,0.04); border:1px solid var(--cor-borda); color:var(--cor-texto-secundario);') + '">'
+                    + '<i class="fa-solid fa-wand-magic-sparkles"></i> ' + (diferente
+                        ? '<b>Conferido pelo horário da jornada dele:</b> as batidas foram lidas pelo horário e o que faltou foi <b>' + esc(faltouTxt) + '</b> (uma batida caiu no campo de outra linha). Confira e ajuste as caixas se precisar. O ponto do dia não é alterado.'
+                        : 'Conferido pelo horário da jornada dele: faltou <b>' + esc(faltouTxt) + '</b>. Você pode marcar ou desmarcar o que quiser cobrar.')
+                    + '</div>');
+            }
+        } catch (eAn) { console.warn('Análise das batidas pelo horário (usa os campos vazios):', eAn); }
+    })();
 
     // Já existe cobrança desse dia? (mesma checagem anti-duplicidade da fila)
     try {
@@ -125986,7 +126025,9 @@ window.enviarCobrancaJustificativaDia = async function(idCartao) {
         const hms = function(iso) { return iso ? new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(iso)) : null; };
         const dsem = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'][new Date(dataIso + 'T12:00:00').getDay()];
         const geradoEm = new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }).format(new Date());
-        const batidas = [['entrada', 'Entrada'], ['ida_refeicao', 'Ida para Refeição'], ['volta_refeicao', 'Volta da Refeição'], ['saida', 'Saída']].map(function(c) { return { rot: c[1], h: hms(window.pontoHoraEfetiva(b, c[0])) }; });
+        try { if (window._cobrDiaAnalisePromise) await window._cobrDiaAnalisePromise; } catch (eP) {}
+        const anCob = (window._cobrDiaAnalise && window._cobrDiaAnalise.dia === dataIso) ? window._cobrDiaAnalise.feitas : null; // leitura pelo horário: a batida vai na linha certa da imagem
+        const batidas = [['entrada', 'Entrada'], ['ida_refeicao', 'Ida para Refeição'], ['volta_refeicao', 'Volta da Refeição'], ['saida', 'Saída']].map(function(c) { return { rot: c[1], h: hms(anCob ? (anCob[c[0]] || null) : window.pontoHoraEfetiva(b, c[0])) }; });
         const imgBlob = await window.desenharImagemPontoDia({ empresa: empresa, nome: nome, unidade: unidade, dataFmt: dataFmt, dsem: dsem, batidas: batidas, pendencia: erros.join(', '), geradoEm: geradoEm });
         if (!imgBlob) throw new Error('Não consegui gerar a imagem dos pontos.');
         const arquivo = new File([imgBlob], 'ponto_' + dataIso + '.jpg', { type: 'image/jpeg' });
