@@ -131837,5 +131837,136 @@ window.exportarExcelBeneficiosExtras = async function(tipo) {
 })();
 </script>
 
+<script>
+// =========================================================================
+// FOTOS DE CRACHÁ PRIVADAS - ETAPA 2 (leitura por link assinado, com o link antigo como reserva)
+// -------------------------------------------------------------------------
+// As fotos de crachá agora também existem no bucket PRIVADO "fotos-crachas" (cópia, nada foi apagado).
+// Este bloco troca, nas <img> da tela, o link público antigo por um link assinado e temporário (1 h)
+// da cópia privada. Só troca DEPOIS de conferir que a imagem assinada carregou; se qualquer coisa
+// falhar, a tela segue com o link antigo, exatamente como antes.
+// DESLIGADO POR PADRÃO. Para testar neste navegador: localStorage.setItem('fotos_priv','1') e recarregar.
+// Para desligar: localStorage.removeItem('fotos_priv') (ou mude LIGADO_PADRAO abaixo para false).
+// =========================================================================
+(function () {
+    'use strict';
+    if (window.__fotosPrivadasIniciado) return;
+    window.__fotosPrivadasIniciado = true;
+
+    const LIGADO_PADRAO = false;
+    let ligado = LIGADO_PADRAO;
+    try {
+        const f = localStorage.getItem('fotos_priv');
+        if (f === '1') ligado = true;
+        if (f === '0') ligado = false;
+    } catch (e) {}
+    if (!ligado) return;
+
+    const SEG = '/storage/v1/object/public/documentos/';
+    const BUCKET = 'fotos-crachas';
+    const VALIDADE = 3600;
+    const REUSO_MS = 50 * 60 * 1000;
+    const conhecidos = new Set();
+    const assinadas = new Map();
+    const aguardando = new Map();
+    const fila = new Set();
+    let timer = null;
+    let carregando = false;
+
+    function caminhoDe(src) {
+        try {
+            if (!src || src.indexOf(SEG) < 0) return null;
+            return decodeURIComponent(src.split(SEG)[1].split('?')[0]);
+        } catch (e) { return null; }
+    }
+
+    async function descarregarFila() {
+        timer = null;
+        const lote = Array.from(fila);
+        fila.clear();
+        for (let i = 0; i < lote.length; i += 100) {
+            const parte = lote.slice(i, i + 100);
+            const mapa = {};
+            try {
+                const r = await supabaseClient.storage.from(BUCKET).createSignedUrls(parte, VALIDADE);
+                if (!r.error && r.data) r.data.forEach(d => { if (d && d.path && d.signedUrl && !d.error) mapa[d.path] = d.signedUrl; });
+            } catch (e) {}
+            parte.forEach(p => {
+                const u = mapa[p] || null;
+                if (u) assinadas.set(p, { url: u, ate: Date.now() + REUSO_MS });
+                (aguardando.get(p) || []).forEach(cb => { try { cb(u); } catch (e) {} });
+                aguardando.delete(p);
+            });
+        }
+    }
+
+    function pedirAssinada(caminho) {
+        return new Promise(resolve => {
+            const c = assinadas.get(caminho);
+            if (c && c.ate > Date.now()) return resolve(c.url);
+            if (!aguardando.has(caminho)) aguardando.set(caminho, []);
+            aguardando.get(caminho).push(resolve);
+            fila.add(caminho);
+            if (!timer) timer = setTimeout(descarregarFila, 60);
+        });
+    }
+
+    function tratarImg(img) {
+        try {
+            if (!img || img.nodeType !== 1 || img.tagName !== 'IMG') return;
+            const orig = img.getAttribute('src');
+            if (!orig || img.dataset.fotoPriv === orig) return;
+            const c = caminhoDe(orig);
+            if (!c || !conhecidos.has(c)) return;
+            img.dataset.fotoPriv = orig;
+            pedirAssinada(c).then(u => {
+                if (!u || img.getAttribute('src') !== orig) return;
+                const teste = new Image();
+                teste.onload = () => { if (img.getAttribute('src') === orig) { img.dataset.fotoOrig = orig; img.src = u; } };
+                teste.src = u;
+            });
+        } catch (e) {}
+    }
+
+    function varrerTudo() { document.querySelectorAll('img').forEach(tratarImg); }
+
+    async function carregarConhecidos() {
+        if (carregando || conhecidos.size) return;
+        carregando = true;
+        try {
+            const r = await supabaseClient.from('fotos_cracha').select('caminho_privado').not('caminho_privado', 'is', null).limit(10000);
+            if (!r.error && r.data) {
+                r.data.forEach(x => { if (x.caminho_privado) conhecidos.add(x.caminho_privado); });
+                if (conhecidos.size) varrerTudo();
+            }
+        } catch (e) {}
+        carregando = false;
+    }
+
+    new MutationObserver(muts => {
+        if (!conhecidos.size) return;
+        for (const m of muts) {
+            if (m.type === 'attributes') { tratarImg(m.target); continue; }
+            m.addedNodes.forEach(n => {
+                if (n.nodeType !== 1) return;
+                if (n.tagName === 'IMG') tratarImg(n);
+                else if (n.querySelectorAll) n.querySelectorAll('img').forEach(tratarImg);
+            });
+        }
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+
+    try {
+        supabaseClient.auth.onAuthStateChange((evento, sessao) => {
+            if (sessao) setTimeout(carregarConhecidos, 800);
+        });
+    } catch (e) {}
+
+    window.__fotosPrivadasStatus = function () {
+        return { ligado: true, conhecidos: conhecidos.size, assinadas: assinadas.size,
+                 trocadas: document.querySelectorAll('img[data-foto-orig]').length };
+    };
+})();
+</script>
+
 </body>
 </html>

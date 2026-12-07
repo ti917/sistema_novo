@@ -33,7 +33,10 @@ def caminho_da_url(u):
 
 
 def main():
-    linhas = req("GET", "/rest/v1/fotos_cracha?select=id,url_foto&caminho_privado=is.null&url_foto=not.is.null&limit=5000")
+    # Pega todas as fotos e copia as que ainda não têm cópia OU cuja foto foi trocada depois
+    # (caminho_privado diferente do caminho atual da url_foto).
+    todas = req("GET", "/rest/v1/fotos_cracha?select=id,url_foto,caminho_privado&url_foto=not.is.null&limit=10000")
+    linhas = [l for l in todas if caminho_da_url(l.get("url_foto")) != l.get("caminho_privado") or not l.get("caminho_privado")]
     total = len(linhas)
     copiadas = ja_existia = sem_caminho = erros = 0
     for i, l in enumerate(linhas, 1):
