@@ -122727,7 +122727,8 @@ window.listarColabsParaPontoWhatsapp = async function() {
     if (cont) cont.innerHTML = '<p style="text-align:center; color:var(--cor-texto-secundario); padding:20px;"><i class="fa-solid fa-circle-notch fa-spin"></i></p>';
 
     try {
-        let queryColabs = supabaseClient.from('perfis').select('id, nome, unidade, status').eq('perfil', 'Colaborador').eq('status', 'Ativo').order('nome');
+        // Ativos + Desligados (quem está cumprindo aviso ainda trabalha e precisa aparecer; os que já saíram ficam só na busca do calendário)
+        let queryColabs = supabaseClient.from('perfis').select('id, nome, unidade, status, ud_resc:dados_rescisao->>ultimo_dia, opc_resc:dados_rescisao->>opcao_aviso').eq('perfil', 'Colaborador').in('status', ['Ativo', 'Desligado']).order('nome');
         if (typeof empresaSelecionadaFiltro !== 'undefined' && empresaSelecionadaFiltro !== 'Todas') {
             queryColabs = queryColabs.eq('empresa', empresaSelecionadaFiltro);
         }
@@ -122781,7 +122782,18 @@ window.listarColabsParaPontoWhatsapp = async function() {
         } catch (eUniGeo) { console.warn('Não foi possível checar coordenadas das unidades:', eUniGeo); }
         window.renderizarAvisoUnidadesSemCoordPonto();
 
-        window.pontoColabsGlobais = colabs || [];
+        // Separa: Ativo e Desligado ainda no aviso (saída prática >= hoje) = lista normal; Desligado que já saiu = só pesquisa do calendário
+        const hojeIsoLista = window.dataSPPontoWhatsapp ? window.dataSPPontoWhatsapp(new Date().toISOString()) : new Date().toISOString().slice(0, 10);
+        const colabsAtivosLista = [], colabsSaidos = [];
+        (colabs || []).forEach(function(c) {
+            if (c.status !== 'Desligado') { colabsAtivosLista.push(c); return; }
+            const av = window.pontoAvisoRescisao({ status: 'Desligado', dados_rescisao: { ultimo_dia: c.ud_resc, opcao_aviso: c.opc_resc } });
+            const aindaNoAviso = av ? (av.saidaIso >= hojeIsoLista || /defin/i.test(String(c.ud_resc || ''))) : /defin/i.test(String(c.ud_resc || ''));
+            if (aindaNoAviso) colabsAtivosLista.push(c);
+            else if (mapaConfig[c.id] && mapaConfig[c.id].habilitado) colabsSaidos.push(c);
+        });
+        window.pontoColabsSaidos = colabsSaidos;
+        window.pontoColabsGlobais = colabsAtivosLista;
         window.pontoConfigMapa = mapaConfig;
         window.popularSelectUnidadesPonto('select-unidade-ponto-pessoa', window.pontoColabsGlobais);
         window.renderizarListaPontoWhatsapp();
@@ -123813,7 +123825,7 @@ window.extrairMinutosEsperadosDia = function(jornadaVigente, dataStr) {
 window.pontoPerfilCache = window.pontoPerfilCache || {};
 window.obterPerfilPontoCache = async function(colaboradorId) {
     if (window.pontoPerfilCache[colaboradorId]) return window.pontoPerfilCache[colaboradorId];
-    const { data, error } = await supabaseClient.from('perfis').select('id, dados_admissao').eq('id', colaboradorId).single();
+    const { data, error } = await supabaseClient.from('perfis').select('id, dados_admissao, status, dados_rescisao').eq('id', colaboradorId).single();
     if (error || !data) return null;
     window.pontoPerfilCache[colaboradorId] = data;
     return data;
@@ -126476,6 +126488,7 @@ window.renderizarDropdownBuscaColabCalendario = function(itens, rotuloVazio) {
     itens.forEach(function(c) {
         const item = document.createElement('div');
         item.textContent = c.nome;
+        if (c.status === 'Desligado') { const tg = document.createElement('span'); tg.textContent = c.noAviso ? 'em aviso' : 'desligado'; tg.style.cssText = 'margin-left:8px; font-size:0.68rem; padding:1px 8px; border-radius:999px; border:1px solid rgba(255,152,0,0.5); color:#ff9800;'; item.appendChild(tg); }
         item.style.cssText = 'padding:8px 12px; cursor:pointer; border-bottom:1px solid rgba(255,255,255,0.05);';
         item.onmouseenter = function() { item.style.background = 'rgba(0,188,212,0.15)'; };
         item.onmouseleave = function() { item.style.background = ''; };
@@ -126492,7 +126505,10 @@ window.filtrarBuscaColabCalendarioPonto = function() {
     const input = document.getElementById('input-busca-colab-ponto-calendario');
     if (!input) return;
     const termo = (input.value || '').trim().toLowerCase();
-    const todos = (window.pontoColabsGlobais || []).slice().sort(function(a, b) { return (a.nome || '').localeCompare(b.nome || ''); });
+    const idsJa = new Set((window.pontoColabsGlobais || []).map(function(c) { return c.id; }));
+    const todos = (window.pontoColabsGlobais || []).concat((window.pontoColabsSaidos || []).filter(function(c) { return !idsJa.has(c.id); }))
+        .map(function(c) { return c.status === 'Desligado' ? Object.assign({}, c, { noAviso: (window.pontoColabsGlobais || []).some(function(g) { return g.id === c.id; }) }) : c; })
+        .sort(function(a, b) { return (a.nome || '').localeCompare(b.nome || ''); });
 
     if (!termo) {
         const recentes = window.obterUltimosColabsBuscadosCalendario();
@@ -126599,7 +126615,7 @@ window.abrirCriarPontoManualDia = async function(dataStr) {
     const colaboradorId = estado.colaboradorId;
     if (!colaboradorId) return;
 
-    const c = (window.pontoColabsGlobais || []).find(function(x) { return x.id === colaboradorId; });
+    const c = (window.pontoColabsGlobais || []).concat(window.pontoColabsSaidos || []).find(function(x) { return x.id === colaboradorId; });
     const nome = c ? c.nome : '';
     const unidade = c ? c.unidade : '';
     const dataFmt = new Date(dataStr + 'T12:00:00').toLocaleDateString('pt-BR');
@@ -126739,7 +126755,7 @@ window.abrirDetalhesEscalaPontoDia = function(dataStr) {
     const estado = window.pontoCalendarioEstado;
     const colaboradorId = estado.colaboradorId;
     if (!colaboradorId) return;
-    const c = (window.pontoColabsGlobais || []).find(function(x) { return x.id === colaboradorId; });
+    const c = (window.pontoColabsGlobais || []).concat(window.pontoColabsSaidos || []).find(function(x) { return x.id === colaboradorId; });
     const nome = c ? c.nome : '';
     const diaEscala = (window.pontoCalendarioMapaEscala || {})[dataStr];
     if (!diaEscala) { mostrarAlerta('Não encontrei os detalhes desse dia. Atualiza o calendário e tenta de novo.', 'erro'); return; }
@@ -126841,7 +126857,7 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
         const pad = function(n) { return String(n).padStart(2, '0'); };
         const iniMes = ano + '-' + pad(mes + 1) + '-01';
         const fimMes = ano + '-' + pad(mes + 1) + '-' + pad(new Date(ano, mes + 1, 0).getDate());
-        const colab = (window.pontoColabsGlobais || []).find(function(x) { return x.id === colabId; });
+        const colab = (window.pontoColabsGlobais || []).concat(window.pontoColabsSaidos || []).find(function(x) { return x.id === colabId; });
         const unidade = colab ? colab.unidade : (unidadeOpt || null);
         const [perfil, rCfg, rFech] = await Promise.all([
             window.obterPerfilPontoCache(colabId),
@@ -126852,6 +126868,7 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
         const tolCfg = window.pontoToleranciaDaUnidade(unidade);
         const jornadaRaiz = (perfil && perfil.dados_admissao && perfil.dados_admissao.jornada) || null;
         if (!jornadaRaiz) return res;
+        const avisoSaldo = window.pontoAvisoRescisao(perfil);
         const dataInicioPonto = rCfg && rCfg.data ? rCfg.data.data_inicio_ponto : null;
         // Sem data de início do ponto cadastrada = não dá pra saber desde quando cobrar: não calcula saldo.
         if (!dataInicioPonto) { res.semInicio = true; return res; }
@@ -126902,6 +126919,13 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
                     const c = jor.escala[nomesDia[cursor.getDay()]];
                     if (c.status === 'Folga') folga = true; else { target = parseHorario(c.horario); horarioDiaTxt = c.horario; }
                 }
+                // Aviso prévio (ver pontoAvisoRescisao): depois do último dia e nos 7 dias de redução não há meta
+                let avisoDiaTipo = null;
+                if (avisoSaldo && !folga) {
+                    if (ds > avisoSaldo.ultimoIso) { target = 0; folga = true; avisoDiaTipo = 'desligado'; }
+                    else if (avisoSaldo.reduz7 && ds > avisoSaldo.saidaIso) { target = 0; folga = true; avisoDiaTipo = 'antecipacao7'; }
+                    else if (avisoSaldo.reduz2h && avisoSaldo.inicioIso && ds >= avisoSaldo.inicioIso) avisoDiaTipo = 'reducao2h';
+                }
                 // Feriado (nacional, estadual, municipal ou da unidade): quem não é 12x36 não tem meta nesse dia
                 if (jor.tipo !== '12x36' && !folga && target > 0) {
                     const _fer = (window.feriadosDaUnidadeNoAno(unidade, parseInt(ds.slice(0, 4), 10)) || {})[ds];
@@ -126914,6 +126938,7 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
                         ref = ((hf * 60 + mf) - (hi * 60 + mi) + 1440) % 1440;
                     }
                     target = Math.max(0, target - ref);
+                    if (avisoDiaTipo === 'reducao2h') target = Math.max(0, target - 120);
                 }
                 const p = pontos[ds] || null;
                 const ent1 = p ? window.pontoHoraEfetiva(p, 'entrada') : null, sai1 = p ? window.pontoHoraEfetiva(p, 'ida_refeicao') : null;
@@ -126942,7 +126967,7 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
                     if (trab > target) credito = trab - target;
                     else if (trab < target && !justificado) debito = p ? (target - trab) : target;
                 }
-                res.dias[ds] = { meta: target, trab: trab, temPonto: !!p, folga: folga, impar: !!(impar && !folga && target > 0 && !justificado), ordemInv: !!ordemInv };
+                res.dias[ds] = { aviso: avisoDiaTipo, meta: target, trab: trab, temPonto: !!p, folga: folga, impar: !!(impar && !folga && target > 0 && !justificado), ordemInv: !!ordemInv };
             }
             saldo += credito - debito;
             const d = res.dias[ds] || (res.dias[ds] = {});
@@ -127710,6 +127735,28 @@ window.relMultiAtualizarResumo = function() {
     }
 };
 
+// Aviso prévio do colaborador (status Desligado, mas ainda trabalhando): o sistema sabe sozinho pela rescisão
+// (opção escolhida, data do aviso e último dia) — não depende do RH lançar nada no ponto.
+//  - "Redução de 7 Dias": os 7 últimos dias do aviso são folga (Antecipação de Demissão); a saída prática é o último dia - 7.
+//  - "Redução de 2h diárias": em cada dia do aviso a meta cai 2h (não desconta).
+window.pontoAvisoRescisao = function(colab) {
+    try {
+        if (!colab || colab.status !== 'Desligado' || !colab.dados_rescisao) return null;
+        let r = Object.assign({}, colab.dados_rescisao);
+        if (typeof window.normalizarUltimoDiaResc === 'function') r = window.normalizarUltimoDiaResc(r);
+        const m = String(r.ultimo_dia || '').match(/(\d{2})\/(\d{2})\/(\d{4})/);
+        if (!m) return null;
+        const iso = function(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+        const ult = new Date(+m[3], +m[2] - 1, +m[1], 12, 0, 0);
+        const reduz7 = r.opcao_aviso === 'Redução de 7 Dias';
+        const reduz2h = r.opcao_aviso === 'Redução de 2h diárias';
+        const sai = new Date(ult); if (reduz7) sai.setDate(sai.getDate() - 7);
+        let inicioIso = null;
+        if (r.data_comunicado && /^\d{4}-\d{2}-\d{2}/.test(r.data_comunicado)) { const a = String(r.data_comunicado).slice(0, 10).split('-'); const d0 = new Date(+a[0], +a[1] - 1, +a[2], 12, 0, 0); d0.setDate(d0.getDate() + 1); inicioIso = iso(d0); }
+        return { ultimoIso: iso(ult), saidaIso: iso(sai), inicioIso: inicioIso, reduz7: reduz7, reduz2h: reduz2h };
+    } catch (e) { return null; }
+};
+
 window.relColabPassaFiltro = function(colab) {
     const dim = document.getElementById('rel-filtro-tipo').value;
     const sel = window.relMultiSel;
@@ -127801,7 +127848,7 @@ window.relRenderizarTabela = function(colunas, linhas) {
             if (/^Folga/i.test(t)) cls = 'rel-tag-folga';
             else if (/^Falta/i.test(t)) cls = 'rel-tag-falta';
             else if (/^Ponto incompleto/i.test(t)) cls = 'rel-tag-inc';
-            else if (/^Dia em andamento/i.test(t)) cls = 'rel-tag-and';
+            else if (/^Dia em andamento/i.test(t) || /^Aviso prévio/i.test(t)) cls = 'rel-tag-and';
             else if (/^Desligad/i.test(t)) cls = 'rel-tag-folga';
             if (cls) return '<span class="rel-tag ' + cls + '">' + t + '</span>';
         }
@@ -128883,6 +128930,7 @@ window.gerarRelatorioAdmin = async function() {
                 const configBHUnidade = mapaConfigBH[colab.unidade] || null;
                 // Unidade que NÃO usa banco de horas: o espelho não mostra saldo (só o que aconteceu no dia)
                 const usaBancoUnid = !(configBHUnidade && configBHUnidade.usa_banco === false);
+                const avisoPontoColab = window.pontoAvisoRescisao(colab);
 
                 diasPeriodo.forEach(diaObj => {
                     const dataIso = diaObj.toISOString().split('T')[0];
@@ -128918,8 +128966,14 @@ window.gerarRelatorioAdmin = async function() {
                         }
                     }
 
+                    // Aviso prévio: 7 dias finais = folga (antecipação); 2h diárias = meta menor
+                    let antecipacao7 = false, aviso2h = false;
+                    if (avisoPontoColab && !jaDesligado) {
+                        if (avisoPontoColab.reduz7 && dataIso > avisoPontoColab.saidaIso && dataIso <= avisoPontoColab.ultimoIso) antecipacao7 = true;
+                        if (avisoPontoColab.reduz2h && avisoPontoColab.inicioIso && dataIso >= avisoPontoColab.inicioIso && dataIso <= avisoPontoColab.ultimoIso) aviso2h = true;
+                    }
                     let targetMin = 0, ehFolgaEscala = false, horarioDiaTxt = null;
-                    if (jaDesligado) ehFolgaEscala = true;
+                    if (jaDesligado || antecipacao7) ehFolgaEscala = true;
                     else
                     if (jor.tipo === '12x36') {
                         if (jor.data_inicio) {
@@ -128952,6 +129006,7 @@ window.gerarRelatorioAdmin = async function() {
                             refeicaoMin = ((hf * 60 + mf) - (hi * 60 + mi) + 1440) % 1440;
                         }
                         targetMin = Math.max(0, targetMin - refeicaoMin);
+                        if (aviso2h) targetMin = Math.max(0, targetMin - 120);
                     }
 
                     // 🔒 Hora efetiva = correção justificada (se houver) senão a batida original.
@@ -129004,6 +129059,7 @@ window.gerarRelatorioAdmin = async function() {
                     const ausenciaJustificada = !!ausDia && siglaAusUp !== 'FA';
 
                     if (jaDesligado) motivo = 'Desligado';
+                    else if (antecipacao7) motivo = 'Aviso prévio: redução de 7 dias (folga)';
 
                     if (!jaDesligado && !ehFolgaEscala && targetMin > 0) {
                         if (minTrabalhados > targetMin) { credito = minTrabalhados - targetMin; }
@@ -129020,6 +129076,7 @@ window.gerarRelatorioAdmin = async function() {
                         motivo = nomeFeriadoDiaPonto ? ('Feriado: ' + nomeFeriadoDiaPonto) : 'Folga';
                     }
 
+                    if (aviso2h && !motivo && !ehFolgaEscala) motivo = 'Aviso prévio: redução de 2h por dia';
                     // 👇 1º par de batidas EXTRAS: colunas Ext. Entrada / Ext. Saída (a ordem define: 1ª = entrada, 2ª = saída)
                     // (01/12/2026) Extra desconsiderada pelo RH já fica de fora (pontoExtrasDoCartao). Extra que foi MOVIDA pra uma batida normal
                     // (mesmo horário de 1ª/2ª Entrada ou Saída do dia) também não aparece mais como extra — senão ela contaria duas vezes.
