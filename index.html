@@ -10265,6 +10265,17 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
                     </div>
                 </div>
 
+                <!-- 🔐 BLOCO: MENUS E PERMISSÕES (só Admin/Gestor) — já sai configurado ao criar o perfil -->
+                <div id="bloco-menus-cadastro" class="hidden" style="background: rgba(255, 152, 0, 0.05); padding: 20px; border-radius: 12px; border: 1px solid rgba(255, 152, 0, 0.35); border-left: 4px solid #ff9800; margin-bottom: 25px;">
+                    <h4 style="color: #ff9800; margin-bottom: 5px; font-size: 1.05rem;"><i class="fa-solid fa-lock"></i> Menus e Permissões do <span id="menus-cadastro-perfil">Gestor</span></h4>
+                    <p style="color: var(--cor-texto-secundario); font-size: 0.85rem; margin-bottom: 12px;">Marque o que essa pessoa vai ver e se pode editar ou só consultar. Depois dá para mudar em <i>Usuários Cadastrados → Configurar Acessos</i>.</p>
+                    <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+                        <button type="button" class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;" onclick="marcarTodosMenusCadastro(true)">Marcar todos</button>
+                        <button type="button" class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;" onclick="marcarTodosMenusCadastro(false)">Desmarcar todos</button>
+                    </div>
+                    <div id="lista-menus-cadastro"></div>
+                </div>
+
                 <!-- 🏢 BLOCO: ALOCAÇÃO (EMPRESA E UNIDADE) -->
                 <div id="bloco-unidade" style="background: rgba(0,0,0,0.2); padding: 20px; border-radius: 12px; border: 1px solid var(--cor-borda); border-left: 4px solid #4fc3f7; margin-bottom: 25px;">
                     <h4 style="color: #4fc3f7; margin-bottom: 15px; font-size: 1.05rem;"><i class="fa-solid fa-building"></i> Alocação Corporativa</h4>
@@ -38744,6 +38755,9 @@ if (erroDependente) {
             if (['Comercial', 'Ambos', 'Comercial_Financeiro', 'Todos'].includes(modulos)) {
                 permissoesObj.nivel_comercial = nivelCom;
             }
+            // 🔐 Menus e permissões escolhidos já no cadastro (Admin/Gestor)
+            const menusCadastro = window.coletarMenusCadastro(perfil);
+            Object.assign(permissoesObj, menusCadastro);
             const { data: respCriar, error: errCriar } = await supabaseClient.functions.invoke('criar-usuario-acesso', {
                 body: {
                     email: document.getElementById('novo-email').value,
@@ -38757,6 +38771,23 @@ if (erroDependente) {
                 try { const j = await errCriar.context.json(); if (j && j.erro) erroCriar = j.erro; } catch (_e) {}
             }
             if (erroCriar) throw new Error(erroCriar);
+
+            // 🛡️ Confere se os menus foram gravados no perfil novo; se a função do servidor não gravou, grava aqui (sem mexer no resto)
+            if (Object.keys(menusCadastro).length) {
+                try {
+                    let novoId = (respCriar && (respCriar.id || respCriar.user_id || respCriar.userId || (respCriar.usuario && respCriar.usuario.id))) || null;
+                    if (!novoId) {
+                        const { data: ach } = await supabaseClient.from('perfis').select('id').eq('nome', nome).eq('perfil', perfil).order('created_at', { ascending: false }).limit(1);
+                        novoId = ach && ach[0] ? ach[0].id : null;
+                    }
+                    if (novoId) {
+                        const { data: fresco } = await supabaseClient.from('perfis').select('permissoes').eq('id', novoId).maybeSingle();
+                        const gravadas = (fresco && fresco.permissoes) || {};
+                        const faltou = Object.keys(menusCadastro).some(k => gravadas[k] === undefined);
+                        if (faltou) await window.salvarPermissoesSeguro(novoId, menusCadastro);
+                    }
+                } catch (ePerm) { console.warn('Menus do cadastro: conferência falhou', ePerm); }
+            }
 
            if (usuarioAtual.perfil === 'Admin' && perfil === 'Gestor') {
                 const tagsNovas = document.querySelectorAll('#lista-unidades-gestor .tag-unidade[data-nova="true"]');
@@ -40232,30 +40263,9 @@ window.salvarPermissoesSeguro = async function(idUser, patch) {
     return { error, permissoes: mescladas };
 };
 
-window.abrirModalPermissoes = async function(idUser) {
-    // Busca no banco pra ter os dados mais frescos
-    const { data: u, error } = await supabaseClient.from('perfis').select('id, nome, perfil, empresa, permissoes').eq('id', idUser).single();
-    if (error || !u) return mostrarAlerta("Erro ao buscar permissões.", "erro");
-
-    const permissoesAtuais = u?.permissoes || {};
-
-    // 👇 Busca TODOS os colaboradores (sem filtrar por empresa) pra garantir que apareçam
-    // sempre, de qualquer unidade/empresa 👇
-    let colaboradoresParaVinculo = [];
-    if (u.perfil === 'Gestor') {
-        const { data: resColabsVinculo, error: errColabsVinculo } = await supabaseClient.from('perfis')
-            .select('id, nome, unidade, empresa, perfil, dados_admissao')
-            .eq('perfil', 'Colaborador')
-            .order('nome')
-            .limit(20000);
-
-        if (errColabsVinculo) console.error('🔍 [DEBUG] Erro ao buscar colaboradores pro vínculo:', errColabsVinculo);
-        colaboradoresParaVinculo = resColabsVinculo || [];
-        console.log('🔍 [DEBUG] Colaborador Vinculado - total encontrado:', colaboradoresParaVinculo.length);
-    }
-
-    // Dicionário de Menus por Perfil
-const menus = u.perfil === 'Admin' ? [
+// Lista de menus configuráveis por perfil (usada no "Configurar Acessos" e no cadastro de Admin/Gestor)
+window.menusDoPerfil = function(perfil) {
+    return perfil === 'Admin' ? [
     { id: 'tela-escala-prevista', icone: 'fa-calendar-check', nome: 'Escalas Previstas' },
     { id: 'tela-bi', icone: 'fa-chart-pie', nome: 'Indicadores e BI' },
     { id: 'tela-solicitacoes', icone: 'fa-bell', nome: 'Central de Solicitações' },
@@ -40304,6 +40314,116 @@ const menus = u.perfil === 'Admin' ? [
     { id: 'tela-pedidos-selecao', icone: 'fa-clipboard-list', nome: 'Pedir Seleção de Candidatos' },
     { id: 'tela-compras-pedido', icone: 'fa-cart-shopping', nome: 'Pedir Compras' }
 ];
+};
+
+// Marcado por padrão? (BI, Central e Escalas Previstas vêm DESLIGADOS no Gestor)
+window.menuVisivelPadrao = function(perfil, menuId) {
+    return !(perfil === 'Gestor' && (menuId === 'tela-bi' || menuId === 'tela-solicitacoes' || menuId === 'tela-escala-prevista'));
+};
+
+// Painel de menus dentro do cadastro de novo Admin/Gestor (mesmo visual do Configurar Acessos)
+window.renderMenusCadastro = function(perfil) {
+    const box = document.getElementById('bloco-menus-cadastro');
+    const lista = document.getElementById('lista-menus-cadastro');
+    if (!box || !lista) return;
+    if (perfil !== 'Admin' && perfil !== 'Gestor') { box.classList.add('hidden'); lista.innerHTML = ''; return; }
+    box.classList.remove('hidden');
+    document.getElementById('menus-cadastro-perfil').textContent = perfil === 'Admin' ? 'Administrador' : 'Gestor';
+    let html = '';
+    window.menusDoPerfil(perfil).forEach(menu => {
+        const vis = window.menuVisivelPadrao(perfil, menu.id);
+        html += `
+        <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.2); padding: 10px 14px; border-radius: 8px; border: 1px solid var(--cor-borda); margin-bottom: 8px;">
+            <label style="display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; margin: 0;">
+                <input type="checkbox" class="chk-cad-menu" data-menu-id="${menu.id}" style="width: 20px; height: 20px; accent-color: #ff9800; cursor: pointer;" ${vis ? 'checked' : ''}>
+                <span style="font-size: 0.92rem;"><i class="fa-solid ${menu.icone}" style="width: 20px; color: var(--cor-texto-secundario);"></i> ${menu.nome}</span>
+            </label>
+            <select class="sel-cad-nivel" data-menu-id="${menu.id}" style="width: 150px; padding: 6px; font-size: 0.8rem;">
+                <option value="edit" selected>Total (Editar)</option>
+                <option value="read">Somente Leitura</option>
+            </select>
+        </div>`;
+    });
+    if (perfil === 'Gestor') {
+        html += `
+        <div style="margin-top: 14px; background: rgba(79,195,247,0.1); padding: 12px 15px; border-radius: 8px; border: 1px dashed #4fc3f7;">
+            <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0;">
+                <input type="checkbox" id="chk-cad-escala-global" style="width: 20px; height: 20px; accent-color: #4fc3f7;">
+                <strong style="color: #4fc3f7;">Visão Global e Regional (Todas as Unidades)</strong>
+            </label>
+            <small style="color: var(--cor-texto-secundario); display: block; margin: 6px 0 0 30px;">Vê a escala e recebe as solicitações de todas as unidades da empresa.</small>
+        </div>
+        <div style="margin-top: 10px; background: rgba(79,195,247,0.1); padding: 12px 15px; border-radius: 8px; border: 1px dashed #4fc3f7;">
+            <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0;">
+                <input type="checkbox" id="chk-cad-assinar-doc" style="width: 20px; height: 20px; accent-color: #4fc3f7;">
+                <strong style="color: #4fc3f7;"><i class="fa-solid fa-file-signature"></i> Assinar Documento (dentro de Edição de Documentos)</strong>
+            </label>
+            <small style="color: var(--cor-texto-secundario); display: block; margin: 6px 0 0 30px;">Desmarcado por padrão.</small>
+        </div>`;
+    }
+    lista.innerHTML = html;
+};
+
+// Só o Admin cria Admin/Gestor; garante o painel certo ao abrir a aba (o select já vem em "Gestor")
+(function() {
+    const sync = () => {
+        const sel = document.getElementById('novo-perfil');
+        if (!sel) return;
+        const ehAdmin = (typeof usuarioAtual !== 'undefined' && usuarioAtual && usuarioAtual.perfil === 'Admin');
+        window.renderMenusCadastro(ehAdmin ? sel.value : 'Colaborador');
+    };
+    window.addEventListener('hashchange', () => setTimeout(sync, 300));
+    setTimeout(sync, 2500);
+})();
+
+window.marcarTodosMenusCadastro = function(marcar) {
+    document.querySelectorAll('.chk-cad-menu').forEach(c => { c.checked = marcar; });
+};
+
+// Lê o painel e devolve o JSON de permissões (ou {} se o painel não está em uso)
+window.coletarMenusCadastro = function(perfil) {
+    const out = {};
+    if (perfil !== 'Admin' && perfil !== 'Gestor') return out;
+    const chks = document.querySelectorAll('.chk-cad-menu');
+    if (!chks.length) return out;
+    chks.forEach(chk => {
+        const id = chk.getAttribute('data-menu-id');
+        const sel = document.querySelector(`.sel-cad-nivel[data-menu-id="${id}"]`);
+        out[id] = { visivel: chk.checked, nivel: sel ? sel.value : 'edit' };
+    });
+    if (perfil === 'Gestor') {
+        const g = document.getElementById('chk-cad-escala-global');
+        if (g) out.escala_global = g.checked;
+        const a = document.getElementById('chk-cad-assinar-doc');
+        if (a) out.assinar_documento_gestor = a.checked;
+    }
+    return out;
+};
+
+window.abrirModalPermissoes = async function(idUser) {
+    // Busca no banco pra ter os dados mais frescos
+    const { data: u, error } = await supabaseClient.from('perfis').select('id, nome, perfil, empresa, permissoes').eq('id', idUser).single();
+    if (error || !u) return mostrarAlerta("Erro ao buscar permissões.", "erro");
+
+    const permissoesAtuais = u?.permissoes || {};
+
+    // 👇 Busca TODOS os colaboradores (sem filtrar por empresa) pra garantir que apareçam
+    // sempre, de qualquer unidade/empresa 👇
+    let colaboradoresParaVinculo = [];
+    if (u.perfil === 'Gestor') {
+        const { data: resColabsVinculo, error: errColabsVinculo } = await supabaseClient.from('perfis')
+            .select('id, nome, unidade, empresa, perfil, dados_admissao')
+            .eq('perfil', 'Colaborador')
+            .order('nome')
+            .limit(20000);
+
+        if (errColabsVinculo) console.error('🔍 [DEBUG] Erro ao buscar colaboradores pro vínculo:', errColabsVinculo);
+        colaboradoresParaVinculo = resColabsVinculo || [];
+        console.log('🔍 [DEBUG] Colaborador Vinculado - total encontrado:', colaboradoresParaVinculo.length);
+    }
+
+    // Dicionário de Menus por Perfil
+const menus = window.menusDoPerfil(u.perfil);
 
     let linhasHtml = '';
     menus.forEach(menu => {
@@ -116878,6 +116998,7 @@ window.mudarPerfilAcesso = function(perfil) {
     const listaEmpresas = document.getElementById('container-lista-empresas-gestao');
     const boxOcultarGestorPerfil = document.getElementById('box-ocultar-gestor');
     const chkOcultarGestorPerfil = document.getElementById('novo-ocultar-do-gestor');
+    if (typeof window.renderMenusCadastro === 'function') window.renderMenusCadastro(perfil);
 
     // 1. Esconde tudo primeiro para limpar a tela
     if (linhaSistemas) linhaSistemas.classList.add('hidden');
