@@ -23778,8 +23778,55 @@ window.precarregarListasFinanceiro = async function () {
 (function(){
   var CB = { txs: [], lancs: [], notas: [], res: [], aba: 'falta', arquivo: '' };
   var LS_IGN = 'cb_ignorados_v1', LS_SUG = 'cb_sugestoes_v1', LS_REJ = 'cb_rejeitados_v1', LS_VINC = 'cb_vinculos_v1';
-  function ls(k){ try { return JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch(e){ return {}; } }
-  function lsSet(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} }
+  // 11/12/2026 — vínculos/ignorados/rejeitados/sugestões agora ficam NO BANCO (tabela financeiro_conciliacao_estado, SQL em
+  // sql_extra/conciliacao_bancaria_estado.sql), iguais pra todo o Financeiro. Se a tabela ainda não existe, continua só no navegador
+  // (como era antes) e a tela avisa. ls()/lsSet() mantêm a mesma forma de uso; o que muda é de onde lê e onde grava.
+  var TAB_EST = 'financeiro_conciliacao_estado', CHAVES_EST = ['cb_vinculos_v1', 'cb_ignorados_v1', 'cb_rejeitados_v1', 'cb_sugestoes_v1'];
+  var EST = { ok: false, dados: {}, fila: Promise.resolve(), avisouErro: false };
+  function lsLocal(k){ try { return JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch(e){ return {}; } }
+  function ls(k){ if (EST.ok && CHAVES_EST.indexOf(k) >= 0) return JSON.parse(JSON.stringify(EST.dados[k] || {})); return lsLocal(k); }
+  function lsSet(k,v){
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){}
+    if (!EST.ok || CHAVES_EST.indexOf(k) < 0) return;
+    var antes = EST.dados[k] || {}, novo = JSON.parse(JSON.stringify(v || {})), up = [], del = [];
+    Object.keys(novo).forEach(function(c){ if (JSON.stringify(novo[c]) !== JSON.stringify(antes[c])) up.push({ tipo: k, chave: c, valor: novo[c], criado_por: (typeof usuarioAtual !== 'undefined' && usuarioAtual) ? usuarioAtual.nome : null }); });
+    Object.keys(antes).forEach(function(c){ if (!(c in novo)) del.push(c); });
+    EST.dados[k] = novo;
+    if (up.length || del.length) estGravar(k, up, del);
+  }
+  function estGravar(k, up, del){
+    EST.fila = EST.fila.then(async function(){
+      try {
+        for (var i = 0; i < up.length; i += 500){ var r = await supabaseClient.from(TAB_EST).upsert(up.slice(i, i + 500), { onConflict: 'tipo,chave' }); if (r.error) throw r.error; }
+        for (var j = 0; j < del.length; j += 100){ var r2 = await supabaseClient.from(TAB_EST).delete().eq('tipo', k).in('chave', del.slice(j, j + 100)); if (r2.error) throw r2.error; }
+      } catch(e){
+        if (!EST.avisouErro){ EST.avisouErro = true; mostrarAlerta('Não consegui salvar no banco o que você acabou de vincular/ignorar: ' + (e.message || e) + '. Fica só neste navegador por enquanto.', 'erro'); }
+      }
+    });
+  }
+  // Lê do banco o que já foi vinculado/ignorado. Na 1ª vez em cada navegador, sobe pro banco o que já estava guardado aqui (sem apagar nada).
+  async function carregarEstado(){
+    try {
+      var linhas = [], de = 0;
+      for (var g = 0; g < 50; g++){
+        var r = await supabaseClient.from(TAB_EST).select('tipo,chave,valor').range(de, de + 999);
+        if (r.error) throw r.error;
+        linhas = linhas.concat(r.data || []);
+        if (!r.data || r.data.length < 1000) break;
+        de += 1000;
+      }
+      var dados = {}; CHAVES_EST.forEach(function(k){ dados[k] = {}; });
+      linhas.forEach(function(l){ if (dados[l.tipo]) dados[l.tipo][l.chave] = l.valor; });
+      var jaSubiu = false; try { jaSubiu = localStorage.getItem('cb_estado_migrado_v1') === '1'; } catch(e){}
+      if (!jaSubiu){
+        var sobe = [];
+        CHAVES_EST.forEach(function(k){ var loc = lsLocal(k); Object.keys(loc).forEach(function(c){ if (!(c in dados[k])){ dados[k][c] = loc[c]; sobe.push({ tipo: k, chave: c, valor: loc[c], criado_por: (typeof usuarioAtual !== 'undefined' && usuarioAtual) ? usuarioAtual.nome : null }); } }); });
+        for (var i = 0; i < sobe.length; i += 500){ var rs = await supabaseClient.from(TAB_EST).upsert(sobe.slice(i, i + 500), { onConflict: 'tipo,chave' }); if (rs.error) throw rs.error; }
+        try { localStorage.setItem('cb_estado_migrado_v1', '1'); } catch(e){}
+      }
+      EST.dados = dados; EST.ok = true;
+    } catch(e){ EST.ok = false; EST.erroMsg = (e && e.message) || String(e); }
+  }
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function money(v){ return Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}); }
   function dbr(iso){ if(!iso) return ''; var p = String(iso).substring(0,10).split('-'); return p[2]+'/'+p[1]+'/'+p[0]; }
@@ -24221,7 +24268,9 @@ window.precarregarListasFinanceiro = async function () {
         if (!todosCentrosCustoGlobais || !todosCentrosCustoGlobais.length) await carregarCentrosCusto(true);
         if (!todasCategoriasGlobais || !todasCategoriasGlobais.length) await carregarCategorias(true);
         CB.txs = txs; CB.arquivo = f.name; CB.aba = 'falta';
+        await carregarEstado();
         await buscarSistema(); cruzar(); render();
+        if (!EST.ok) mostrarAlerta('Atenção: os vínculos e itens ignorados ainda estão sendo guardados só neste navegador (não deu para usar o banco: ' + (EST.erroMsg || 'tabela não encontrada') + '). Rode o SQL conciliacao_bancaria_estado.sql no Supabase para eles ficarem salvos para todo o Financeiro.', 'aviso');
       } catch(e){ box.innerHTML = ''; mostrarAlerta('Erro na conciliação: ' + (e.message || e), 'erro'); }
     };
     rd.readAsText(f, 'windows-1252');
