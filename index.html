@@ -26877,8 +26877,8 @@ window.deletarUnidadeOficial = async function(id) {
     const hojeIso = new Date().toISOString().split('T')[0];
     const [resPerfis, resAusencias, resFerias] = await Promise.all([
         query,
-        supabaseClient.from('ausencias').select('colaborador_id, sigla').eq('status', 'Aprovado').lte('data_inicio', hojeIso).gte('data_fim', hojeIso),
-        supabaseClient.from('solicitacoes_ferias').select('colaborador_id').eq('status', 'Aprovado').lte('data_inicio_ferias', hojeIso).gte('data_fim_ferias', hojeIso)
+        supabaseClient.from('ausencias').select('colaborador_id, sigla, data_inicio, data_fim, motivo').eq('status', 'Aprovado').lte('data_inicio', hojeIso).gte('data_fim', hojeIso),
+        supabaseClient.from('solicitacoes_ferias').select('colaborador_id, data_inicio_ferias, data_fim_ferias').eq('status', 'Aprovado').lte('data_inicio_ferias', hojeIso).gte('data_fim_ferias', hojeIso)
     ]);
 
     if (resPerfis.error) {
@@ -26907,8 +26907,9 @@ window.deletarUnidadeOficial = async function(id) {
 
     // Mapeia quem está de fora hoje
     const mapaAfastamentos = {};
-    if (resAusencias.data) resAusencias.data.forEach(a => mapaAfastamentos[a.colaborador_id] = { tipo: a.sigla });
-    if (resFerias.data) resFerias.data.forEach(f => mapaAfastamentos[f.colaborador_id] = { tipo: 'FER' });
+    // (inicio/fim/motivo: usados só na janela de consulta que abre ao clicar no selo de afastamento/férias)
+    if (resAusencias.data) resAusencias.data.forEach(a => mapaAfastamentos[a.colaborador_id] = { tipo: a.sigla, inicio: a.data_inicio, fim: a.data_fim, motivo: a.motivo });
+    if (resFerias.data) resFerias.data.forEach(f => mapaAfastamentos[f.colaborador_id] = { tipo: 'FER', inicio: f.data_inicio_ferias, fim: f.data_fim_ferias });
 
     // Injeta os dados
     const dadosCompletos = resPerfis.data.map(u => {
@@ -27164,6 +27165,7 @@ window.renderizarPaginacaoAdmissoes = function() {
 
         let corBadge = 'ativo';
         let textoStatusCard = a.status || 'Ativo';
+        let badgeAfastClick = ''; // preenchido só quando o selo é de afastamento/férias (abre a janela de consulta)
         let corDestaqueCard = '#28a745'; 
 
         if(a.status === 'Cancelado(a)' || a.status === 'Excluído') {
@@ -27186,6 +27188,7 @@ window.renderizarPaginacaoAdmissoes = function() {
             corBadge = 'advertencia'; 
             textoStatusCard = a.ausencia_atual.tipo === 'FER' ? 'Férias / Descanso' : `Afastamento (${a.ausencia_atual.tipo})`;
             corDestaqueCard = '#8b5cf6'; 
+            badgeAfastClick = `onclick="verDetalheAfastamentoAdm('${a.id}')" title="Clique para ver as datas e a volta"`;
         } else if (a.status === 'Aguardando ASO') {
             corBadge = 'pendente'; 
             textoStatusCard = 'Falta Exame ASO';
@@ -27274,7 +27277,7 @@ window.renderizarPaginacaoAdmissoes = function() {
                             </span>
                         </div>
                     </div>
-                    <span style="display: flex; flex-direction: column; align-items: flex-end;"><span class="badge ${corBadge}" style="font-size: 0.8rem; padding: 6px 12px; letter-spacing: 0.5px; text-transform: uppercase;">${textoStatusCard}</span>${window.estabBadgeHtml ? window.estabBadgeHtml(a.id) : ''}</span>
+                    <span style="display: flex; flex-direction: column; align-items: flex-end;"><span class="badge ${corBadge}" ${badgeAfastClick} style="font-size: 0.8rem; padding: 6px 12px; letter-spacing: 0.5px; text-transform: uppercase;${badgeAfastClick ? ' cursor: pointer;' : ''}">${textoStatusCard}${badgeAfastClick ? ' <i class="fa-solid fa-circle-info" style="margin-left:4px;opacity:.8;"></i>' : ''}</span>${window.estabBadgeHtml ? window.estabBadgeHtml(a.id) : ''}</span>
                 </div>
                 <div style="padding: 15px 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 15px; background: rgba(255,255,255,0.01);">
                     <div style="border-left: 2px solid #a6b0cf; padding-left: 10px;">
@@ -28630,6 +28633,85 @@ window.aprovarFeriasModal = async function(idFerias, idColab, nomeColab, unidade
 
       // 11/12/2026: "Analisar" da Diretoria na Vaga Excedente. SÓ LEITURA: mostra o que a Diretoria precisa
       // pra decidir (quando começa, cargo, salário, escala, quem enviou). Quem aprova a admissão é o RH, depois.
+
+// Janela só de CONSULTA: ao clicar no selo "Afastamento (xxx)" / "Férias" do cartão em Admissão e Contratação,
+// mostra o tipo, o período, o último dia, quando volta ao trabalho e quantos dias faltam. Não altera nada.
+window.verDetalheAfastamentoAdm = function(idColab) {
+    const colab = (typeof todasAdmissoesAprovadas !== 'undefined' ? todasAdmissoesAprovadas : []).find(c => String(c.id) === String(idColab));
+    const aus = colab && colab.ausencia_atual;
+    if (!colab || !aus) { mostrarAlerta('Não encontrei os dados do afastamento. Atualize a tela e tente de novo.', 'erro'); return; }
+    const esc = (v) => String(v === null || v === undefined ? '' : v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const LABELS = {
+        'FER': 'Férias', 'AF': 'Afastado (INSS)', 'ATM': 'Atestado Médico', 'ATC': 'Atestado de Acompanhante',
+        'ATOB': 'Atestado de Óbito', 'LDM': 'Licença Maternidade', 'LDP': 'Licença Paternidade',
+        'LG': 'Licença Gala/Casamento', 'FE': 'Folga Extra', 'DECL': 'Declaração de Horas', 'SUSP': 'Contrato Suspenso'
+    };
+    const tipoTxt = LABELS[aus.tipo] || ('Afastamento (' + aus.tipo + ')');
+    const paraData = (iso) => { const p = String(iso || '').slice(0, 10).split('-'); return p.length === 3 ? new Date(+p[0], +p[1] - 1, +p[2]) : null; };
+    const br = (d) => d ? d.toLocaleDateString('pt-BR') : '';
+    const ini = paraData(aus.inicio), fim = paraData(aus.fim);
+    const hoje = new Date(); hoje.setHours(0, 0, 0, 0);
+    const MS = 86400000;
+    let volta = null, restam = null, total = null;
+    if (fim) { volta = new Date(fim.getTime() + MS); volta.setHours(0, 0, 0, 0); restam = Math.round((fim.getTime() - hoje.getTime()) / MS) + 1; }
+    if (ini && fim) total = Math.round((fim.getTime() - ini.getTime()) / MS) + 1;
+    const vazio = '<span style="opacity:.7;font-style:italic;font-weight:400;">Não informado</span>';
+    const ehFerias = aus.tipo === 'FER';
+    const cor = ehFerias ? '#ffd54f' : '#8b5cf6';
+    const iniciais = (colab.nome || '?').trim().split(/\s+/).slice(0, 2).map(n => n[0]).join('').toUpperCase();
+    const foto = colab.url_foto_cracha || null;
+    const antigo = document.getElementById('modal-afast-adm'); if (antigo) antigo.remove();
+    const ov = document.createElement('div');
+    ov.id = 'modal-afast-adm';
+    ov.innerHTML = `
+    <style>
+        #modal-afast-adm { position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(6px); z-index: 9999; display: flex; justify-content: center; align-items: center; padding: 16px; }
+        #modal-afast-adm .af-card { width: 100%; max-width: 520px; max-height: 92vh; overflow-y: auto; background: var(--cor-fundo-card, #00152b); border: 1px solid var(--cor-borda); border-radius: 16px; box-shadow: 0 25px 70px rgba(0,0,0,0.45); position: relative; }
+        #modal-afast-adm .af-head { display: flex; align-items: center; gap: 14px; padding: 18px 22px; border-bottom: 1px solid var(--cor-borda); background: linear-gradient(135deg, ${cor}29 0%, rgba(0,0,0,0.25) 60%); border-radius: 16px 16px 0 0; }
+        #modal-afast-adm .af-av { width: 50px; height: 50px; flex-shrink: 0; border-radius: 14px; background: ${cor}; color: #000; font-weight: 900; font-size: 1.1rem; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+        #modal-afast-adm .af-av img { width: 100%; height: 100%; object-fit: cover; }
+        #modal-afast-adm .af-head small { display: block; color: ${cor}; font-size: 0.7rem; font-weight: 800; letter-spacing: 1.2px; text-transform: uppercase; margin-bottom: 3px; }
+        #modal-afast-adm .af-head h3 { margin: 0; font-size: 1.05rem; color: var(--cor-texto-principal); line-height: 1.2; padding-right: 34px; }
+        #modal-afast-adm .af-x { position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--cor-borda); background: rgba(255,255,255,0.05); color: var(--cor-texto-principal); cursor: pointer; }
+        #modal-afast-adm .af-x:hover { background: var(--cor-perigo); border-color: var(--cor-perigo); color: #fff; }
+        #modal-afast-adm .af-body { padding: 18px 22px 22px; }
+        #modal-afast-adm .af-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        #modal-afast-adm .af-dest { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--cor-borda); border-left: 4px solid var(--c, #8b5cf6); background: rgba(255,255,255,0.04); }
+        #modal-afast-adm .af-dest span { display: block; font-size: 0.64rem; font-weight: 800; letter-spacing: 1px; text-transform: uppercase; color: var(--cor-texto-secundario); margin-bottom: 4px; }
+        #modal-afast-adm .af-dest b { font-size: 1.05rem; color: var(--c, var(--cor-texto-principal)); line-height: 1.25; display: block; word-break: break-word; }
+        #modal-afast-adm .af-mot { margin-top: 12px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--cor-borda); background: rgba(255,255,255,0.04); font-size: 0.88rem; color: var(--cor-texto-principal); white-space: pre-wrap; word-break: break-word; }
+        #modal-afast-adm .af-nota { margin-top: 14px; font-size: 0.78rem; color: var(--cor-texto-secundario); display: flex; gap: 8px; align-items: flex-start; }
+        @media (max-width: 480px) { #modal-afast-adm .af-grid { grid-template-columns: 1fr; } }
+    </style>
+    <div class="af-card">
+        <button class="af-x" type="button" title="Fechar"><i class="fa-solid fa-xmark"></i></button>
+        <div class="af-head">
+            <div class="af-av">${foto ? `<img src="${esc(foto)}" alt="">` : esc(iniciais)}</div>
+            <div style="min-width:0;">
+                <small><i class="fa-solid ${ehFerias ? 'fa-umbrella-beach' : 'fa-user-clock'}"></i> ${esc(tipoTxt)}</small>
+                <h3>${esc(colab.nome)}</h3>
+            </div>
+        </div>
+        <div class="af-body">
+            <div class="af-grid">
+                <div class="af-dest" style="--c:${cor};"><span><i class="fa-solid fa-calendar-day"></i> Início</span><b>${ini ? br(ini) : vazio}</b></div>
+                <div class="af-dest" style="--c:${cor};"><span><i class="fa-solid fa-calendar-check"></i> Último dia</span><b>${fim ? br(fim) : vazio}</b></div>
+                <div class="af-dest" style="--c:#28a745;"><span><i class="fa-solid fa-person-walking-arrow-right"></i> Retorno previsto</span><b>${volta ? br(volta) : vazio}</b></div>
+                <div class="af-dest" style="--c:#4fc3f7;"><span><i class="fa-regular fa-hourglass-half"></i> Faltam</span><b>${restam === null ? vazio : (restam <= 0 ? 'Termina hoje' : restam + (restam === 1 ? ' dia' : ' dias'))}</b></div>
+            </div>
+            ${total !== null ? `<div class="af-nota" style="margin-top:12px;"><i class="fa-solid fa-circle-info"></i><span>Período total: <b>${total} ${total === 1 ? 'dia' : 'dias'}</b>. O retorno é o dia seguinte ao último dia; se cair em folga, a pessoa volta no próximo dia da escala.</span></div>` : ''}
+            ${(!ehFerias && aus.motivo) ? `<div class="af-mot"><b style="display:block;font-size:0.7rem;letter-spacing:1px;text-transform:uppercase;color:var(--cor-texto-secundario);margin-bottom:5px;">Motivo registrado</b>${esc(aus.motivo)}</div>` : ''}
+            <div class="af-nota"><i class="fa-solid fa-lock"></i><span>Esta janela é só para consulta. Para alterar datas, use Gestão de Ausências / Férias.</span></div>
+        </div>
+    </div>`;
+    const fechar = () => { ov.remove(); document.removeEventListener('keydown', onEsc, true); };
+    const onEsc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); fechar(); } };
+    document.addEventListener('keydown', onEsc, true);
+    ov.addEventListener('click', (e) => { if (e.target === ov) fechar(); });
+    ov.querySelector('.af-x').addEventListener('click', fechar);
+    document.body.appendChild(ov);
+};
+
       window.analisarVagaExcedente = function(idStr) {
     const colab = (typeof listaAdmissoesPendentes !== 'undefined' ? listaAdmissoesPendentes : []).find(c => c.id === idStr);
     if (!colab) { mostrarAlerta("Não encontrei essa ficha. Atualize a tela e tente de novo.", "erro"); return; }
