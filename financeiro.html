@@ -1489,6 +1489,7 @@
             </tbody>
         </table>
     </div>
+    <div id="insumos-paginacao" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px;"></div>
 </section>
 
             <section id="tela-categorias" class="view-section hidden">
@@ -4960,44 +4961,75 @@ let jurosDaParcela = lanc.juros || 0;
 // ==========================================
 let todosInsumosGlobais = [];
 
-window.carregarInsumos = async function() {
-    const tbody = document.getElementById('lista-insumos-body');
-    tbody.innerHTML = '<tr><td colspan="2" style="text-align: center; padding: 20px;"><i class="fa-solid fa-spinner fa-spin fa-2x" style="color: var(--cor-acento);"></i></td></tr>';
+// 14/12/2026: a TELA de Insumos agora é paginada no servidor (50 por vez) e a busca por nome também é feita no servidor
+// — não carrega mais o catálogo inteiro pra montar a lista. As outras telas (autocomplete de nota, almoxarifado etc.)
+// continuam usando a lista completa em `todosInsumosGlobais`: elas chamam carregarInsumos(true), que só carrega essa
+// lista na memória, sem desenhar a tabela.
+const INSUMOS_POR_PAGINA = 50;
+let insumosPaginaAtual = [];
+let insumosPagina = 0;
+let insumosTotal = 0;
+let insumosSeq = 0;
+let insumosTimerBusca = null;
 
-    let query = supabaseClient.from('financeiro_insumos').select('*').order('nome', { ascending: true });
-    
-    if (empresaFinanceiraSelecionada !== 'Todas') {
-        query = query.eq('empresa', empresaFinanceiraSelecionada);
-    }
-
-    const { data, error } = await query;
-
-    if (error) {
-        tbody.innerHTML = '<tr><td colspan="2" style="text-align: center; color: var(--cor-perigo); padding: 20px;">Erro ao carregar insumos.</td></tr>';
+window.carregarInsumos = async function(silencioso) {
+    // Modo silencioso: só garante a lista completa na memória (usada por outras telas), sem mexer na tabela.
+    if (silencioso === true) {
+        let q = supabaseClient.from('financeiro_insumos').select('*').order('nome', { ascending: true });
+        if (empresaFinanceiraSelecionada !== 'Todas') q = q.eq('empresa', empresaFinanceiraSelecionada);
+        const { data } = await q;
+        todosInsumosGlobais = data || [];
         return;
     }
-
-    todosInsumosGlobais = data || [];
-    filtrarInsumos();
+    // Tela de Insumos: recarrega a página atual (após salvar/excluir) e mantém a lista completa em dia, se já estava carregada.
+    await window.carregarPaginaInsumos(insumosPagina);
+    if (todosInsumosGlobais.length > 0) window.carregarInsumos(true);
 };
 
-window.filtrarInsumos = function() {
-    const termo = document.getElementById('busca-insumo').value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+window.carregarPaginaInsumos = async function(pagina) {
     const tbody = document.getElementById('lista-insumos-body');
-    tbody.innerHTML = '';
+    const meuSeq = ++insumosSeq;
+    insumosPagina = Math.max(0, pagina || 0);
+    tbody.innerHTML = '<tr><td colspan="3" style="text-align: center; padding: 20px;"><i class="fa-solid fa-spinner fa-spin fa-2x" style="color: var(--cor-acento);"></i></td></tr>';
 
-    const filtrados = todosInsumosGlobais.filter(ins => {
-        const nomeNormalizado = (ins.nome || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        return nomeNormalizado.includes(termo);
-    });
+    const termo = (document.getElementById('busca-insumo')?.value || '').trim();
+    const de = insumosPagina * INSUMOS_POR_PAGINA;
+    let query = supabaseClient.from('financeiro_insumos').select('*', { count: 'exact' }).order('nome', { ascending: true }).range(de, de + INSUMOS_POR_PAGINA - 1);
+    if (empresaFinanceiraSelecionada !== 'Todas') query = query.eq('empresa', empresaFinanceiraSelecionada);
+    if (termo) query = query.ilike('nome', '%' + termo.replace(/[%_\\]/g, (m) => '\\' + m) + '%');
 
-    if (filtrados.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="3" style="text-align: center; color: var(--cor-texto-secundario); padding: 20px;">Nenhum insumo encontrado.</td></tr>';
+    const { data, error, count } = await query;
+    if (meuSeq !== insumosSeq) return; // chegou resposta de uma busca mais antiga: ignora
+
+    if (error) {
+        tbody.innerHTML = '<tr><td colspan="3" style="text-align: center; color: var(--cor-perigo); padding: 20px;">Erro ao carregar insumos.</td></tr>';
         return;
     }
 
-    let htmlInsumos = '';
-    filtrados.forEach(ins => {
+    insumosTotal = count || 0;
+    // Página vazia depois de excluir o último item da última página: volta uma página
+    if ((data || []).length === 0 && insumosPagina > 0 && insumosTotal > 0) return window.carregarPaginaInsumos(insumosPagina - 1);
+
+    insumosPaginaAtual = data || [];
+    window.renderizarInsumos();
+};
+
+// Chamado a cada tecla na busca: espera o usuário parar de digitar e busca no servidor desde a página 1.
+window.filtrarInsumos = function() {
+    clearTimeout(insumosTimerBusca);
+    insumosTimerBusca = setTimeout(() => window.carregarPaginaInsumos(0), 350);
+};
+
+window.renderizarInsumos = function() {
+    const tbody = document.getElementById('lista-insumos-body');
+    const paginaDados = insumosPaginaAtual;
+    tbody.innerHTML = '';
+
+    if (paginaDados.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="3" style="text-align: center; color: var(--cor-texto-secundario); padding: 20px;">Nenhum insumo encontrado.</td></tr>';
+    } else {
+        let htmlInsumos = '';
+    paginaDados.forEach(ins => {
         htmlInsumos += `
             <tr style="border-bottom: 1px solid var(--cor-borda); transition: 0.2s;" onmouseover="this.style.background='rgba(255,255,255,0.02)'" onmouseout="this.style.background='transparent'">
                 <td style="padding: 15px;">
@@ -5011,7 +5043,22 @@ window.filtrarInsumos = function() {
             </tr>
         `;
     });
-    tbody.innerHTML = htmlInsumos;
+        tbody.innerHTML = htmlInsumos;
+    }
+
+    const pag = document.getElementById('insumos-paginacao');
+    if (pag) {
+        const totalPaginas = Math.max(1, Math.ceil(insumosTotal / INSUMOS_POR_PAGINA));
+        const ini = insumosTotal === 0 ? 0 : insumosPagina * INSUMOS_POR_PAGINA + 1;
+        const fim = Math.min(insumosTotal, (insumosPagina + 1) * INSUMOS_POR_PAGINA);
+        pag.innerHTML = `
+            <span style="color: var(--cor-texto-secundario); font-size: 0.85rem;">Mostrando <b>${ini}-${fim}</b> de <b>${insumosTotal}</b> insumos</span>
+            <div style="display: flex; align-items: center; gap: 10px;">
+                <button type="button" class="btn-secondary" style="padding: 6px 14px; font-size: 0.8rem;" ${insumosPagina <= 0 ? 'disabled' : ''} onclick="carregarPaginaInsumos(${insumosPagina - 1})"><i class="fa-solid fa-chevron-left"></i> Anterior</button>
+                <span style="color: var(--cor-texto-secundario); font-size: 0.85rem;">Página ${insumosPagina + 1} de ${totalPaginas}</span>
+                <button type="button" class="btn-secondary" style="padding: 6px 14px; font-size: 0.8rem;" ${insumosPagina + 1 >= totalPaginas ? 'disabled' : ''} onclick="carregarPaginaInsumos(${insumosPagina + 1})">Próxima <i class="fa-solid fa-chevron-right"></i></button>
+            </div>`;
+    }
 };
 
 window.abrirModalInsumo = function(id = null) {
@@ -5022,7 +5069,7 @@ window.abrirModalInsumo = function(id = null) {
     let tituloModal = '<i class="fa-solid fa-plus"></i> Novo Insumo';
     
     if (id) {
-        insumo = todosInsumosGlobais.find(i => i.id === id) || { nome: '' };
+        insumo = insumosPaginaAtual.find(i => i.id === id) || todosInsumosGlobais.find(i => i.id === id) || { nome: '' };
         tituloModal = '<i class="fa-solid fa-pen"></i> Editar Insumo';
     }
 
@@ -5123,6 +5170,7 @@ window.abrirModalInsumo = function(id = null) {
 
 // Gatilho para carregar os insumos assim que a aba for clicada
 document.querySelector('.sidebar-item[data-target="tela-insumos"]')?.addEventListener('click', () => {
+    insumosPagina = 0;
     carregarInsumos();
 });
 
@@ -6201,6 +6249,7 @@ window.rescisoesEmMemoria = rescisoesSeguras;
             // -------------------------
             
             if (!document.getElementById('tela-insumos').classList.contains('hidden')) {
+                insumosPagina = 0;
                 carregarInsumos();
             }
 
