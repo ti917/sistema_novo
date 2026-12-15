@@ -58,6 +58,26 @@ create policy ra_financeiro_select on public.relatorios_atividades for select to
     )
   );
 
+-- 3b) Devolver relatório / ver devolvidos (só troca a condição USING; o comando e o WITH CHECK ficam como estão)
+alter policy ra_financeiro_devolver on public.relatorios_atividades
+  using (
+    status = 'enviado' and exists (
+      select 1 from public.perfis p
+      where p.id = auth.uid()
+        and ( p.perfil = 'Admin'
+              or p.permissoes->>'sistemas_permitidos' in ('Financeiro','RH_Financeiro','RH_Financeiro_SAC','Comercial_Financeiro','Todos') )
+    )
+  );
+alter policy ra_financeiro_select_devolvidos on public.relatorios_atividades
+  using (
+    status = 'rascunho' and motivo_devolucao is not null and exists (
+      select 1 from public.perfis p
+      where p.id = auth.uid()
+        and ( p.perfil = 'Admin'
+              or p.permissoes->>'sistemas_permitidos' in ('Financeiro','RH_Financeiro','RH_Financeiro_SAC','Comercial_Financeiro','Todos') )
+    )
+  );
+
 -- 4) Orçamentos do site (Comercial)
 drop policy if exists orc_site_comercial_select on public.orcamentos_site;
 drop policy if exists orc_site_comercial_update on public.orcamentos_site;
