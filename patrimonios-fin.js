@@ -445,6 +445,7 @@ window.__renderizarPaginaPatrimonio = function() {
             <td><span style="padding: 3px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: bold; ${i.status === 'Ativo' ? 'background: rgba(40,167,69,0.15); color: #28a745;' : 'background: rgba(220,53,69,0.15); color: var(--cor-perigo);'}">${i.status}</span></td>
             <td style="white-space: nowrap;">
                 <button class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem; border-color: #ff7043; color: #ff7043;" onclick="window.abrirModalQrCodePatrimonio('${i.id}')"><i class="fa-solid fa-qrcode"></i> QR</button>
+                <button class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;" title="Abrir uma cotação para este item" onclick="window.PF_cotarItem('${i.id}')"><i class="fa-solid fa-scale-balanced"></i> Cotar</button>
                 ${souAdminPatrimonioLista ? `<button class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;" onclick="window.abrirModalItemPatrimonio('${i.id}')"><i class="fa-solid fa-pen"></i></button>
                 <button class="btn-secondary" style="padding: 6px 12px; font-size: 0.8rem; color: var(--cor-perigo); border-color: var(--cor-perigo);" onclick="window.excluirItemPatrimonio('${i.id}')"><i class="fa-solid fa-trash"></i></button>` : ''}
             </td>
@@ -1249,6 +1250,15 @@ window.excluirVistoriaPatrimonio = async function(idVistoria) {
     }
 };
 // Abrir cotacao a partir de uma solicitacao de ajuste (o modal e a criacao ficam em CQ_cotarAjuste, no bloco de Cotacoes)
+// Abrir cotacao direto de um item cadastrado (ex.: comprar outro igual) — mesma janela e mesmo fluxo da cotacao de ajuste
+window.PF_cotarItem = async function(idItem){
+    try {
+        var r = await supabaseClient.from('patrimonios').select('codigo, nome, unidade').eq('id', idItem).single();
+        if (r.error) throw r.error;
+        if (!window.CQ_cotarAjuste) return mostrarAlerta('A tela de Cotações ainda não carregou. Tente de novo em instantes.', 'aviso');
+        window.CQ_cotarAjuste({ ajusteId: null, codigo: r.data.codigo || '', nome: r.data.nome || 'Patrimônio', unidade: r.data.unidade || '', observacao: '' });
+    } catch(e){ mostrarAlerta('Erro ao abrir a cotação: ' + (e.message || e), 'erro'); }
+};
 window.PF_cotarAjuste = async function(idSolicitacao){
     try {
         var r = await supabaseClient.from('patrimonio_solicitacoes_ajuste').select('*, patrimonios(codigo, nome, unidade)').eq('id', idSolicitacao).single();
