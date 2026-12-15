@@ -58,10 +58,18 @@ create policy ra_financeiro_select on public.relatorios_atividades for select to
     )
   );
 
--- 3b) Devolver relatório / ver devolvidos (só troca a condição USING; o comando e o WITH CHECK ficam como estão)
+-- 3b) Devolver relatório / ver devolvidos (só troca as condições de acesso (USING / WITH CHECK); o tipo da regra continua o mesmo)
 alter policy ra_financeiro_devolver on public.relatorios_atividades
   using (
     status = 'enviado' and exists (
+      select 1 from public.perfis p
+      where p.id = auth.uid()
+        and ( p.perfil = 'Admin'
+              or p.permissoes->>'sistemas_permitidos' in ('Financeiro','RH_Financeiro','RH_Financeiro_SAC','Comercial_Financeiro','Todos') )
+    )
+  )
+  with check (
+    status = 'rascunho' and exists (
       select 1 from public.perfis p
       where p.id = auth.uid()
         and ( p.perfil = 'Admin'
