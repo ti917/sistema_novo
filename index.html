@@ -126813,6 +126813,41 @@ window.salvarAjusteDia = async function(idCartao) {
         guardados.forEach(function(g) { if (g.bt.isConnected) { g.bt.disabled = g.dis; g.bt.style.opacity = ''; g.bt.style.cursor = ''; g.bt.innerHTML = g.html; } });
     }
 };
+
+// Regras da INCLUSÃO de marcação (só roda quando o ajuste ACRESCENTA marcação ao dia; mudar o horário de uma marcação que já existe não entra aqui).
+// Devolve o texto do erro ou '' se pode salvar. Se algo falhar na checagem, deixa salvar (não trava o RH por erro técnico).
+window._ajValidarInclusao = async function(b) {
+    const chaves = ['entrada', 'ida_refeicao', 'volta_refeicao', 'saida'];
+    const els = chaves.map(function(k) { return document.getElementById('aj-' + k); });
+    if (els.some(function(e) { return !e; })) return '';
+    const finais = els.map(function(e) { return (e.value || '').trim(); });
+    const iniciais = els.map(function(e) { return (e.getAttribute('data-inicial') || '').trim(); });
+    const nFin = finais.filter(Boolean).length, nIni = iniciais.filter(Boolean).length;
+    if (nFin <= nIni) return '';                       // não acrescentou marcação
+    const hoje = window.dataSPPontoWhatsapp(new Date().toISOString());
+    const extrasAtivas = (Array.isArray(b.batidas_extras) ? b.batidas_extras : []).filter(function(x, i) {
+        const c = (b.correcoes || {})['extra_' + i]; return !(c && c.desconsiderada);
+    }).length;
+    if (String(b.data).slice(0, 10) < hoje && (nFin + extrasAtivas) % 2 === 1) {
+        return 'Não foi possível salvar: com essa inclusão o dia ficaria com <b>' + (nFin + extrasAtivas) + ' marcações</b> (número ímpar). Inclua também a marcação que falta (ex.: a saída) para o dia fechar em pares.';
+    }
+    const ref = await window.pontoReferenciaDiaJornada(b);
+    const mi = function(h) { const m = String(h || '').match(/^(\d{1,2}):(\d{2})/); return m ? (+m[1]) * 60 + (+m[2]) : null; };
+    const dif = function(a, c) { return (((c - a) % 1440) + 1440) % 1440; };
+    if (ref && finais[0] && finais[3]) {
+        const e = mi(finais[0]), sa = mi(finais[3]), pe = mi(ref.entrada), ps = mi(ref.saida);
+        if (e !== null && sa !== null && pe !== null && ps !== null) {
+            let trab = dif(e, sa), meta = dif(pe, ps);
+            if (finais[1] && finais[2]) { const i1 = mi(finais[1]), v1 = mi(finais[2]); if (i1 !== null && v1 !== null) trab -= dif(i1, v1); }
+            const ri = mi(ref.refIni), rf = mi(ref.refFim); if (ri !== null && rf !== null) meta -= dif(ri, rf);
+            if (trab > meta + 10) {
+                return 'Não foi possível salvar: essa inclusão deixaria o dia com <b>' + Math.floor((trab - meta) / 60) + 'h' + String((trab - meta) % 60).padStart(2, '0') + ' a mais que a jornada</b>. A Portaria 671 não permite incluir marcação para lançar hora extra; hora extra tem que vir de marcação batida pelo colaborador ou de hora extra solicitada e aprovada.';
+            }
+        }
+    }
+    return '';
+};
+
 window._salvarAjusteDiaImpl = async function(idCartao) {
     const b = window.pontoCartoesPorId[idCartao];
     if (!b) return;
@@ -126879,6 +126914,12 @@ window._salvarAjusteDiaImpl = async function(idCartao) {
         mudou++;
     });
     if (!mudou) { mostrarAlerta('Nenhum horário foi alterado.', 'info'); return; }
+    // Parecer da advogada (15/12/2026): incluir marcação esquecida só vale se o dia não ficar com número ÍMPAR de marcações
+    // e a inclusão NÃO pode servir pra lançar hora extra (Portaria 671, art. 82 §único; MTE Perguntas e Respostas nº 55 e 56).
+    try {
+        const msgRegra = await window._ajValidarInclusao(b);
+        if (msgRegra) { mostrarAlerta(msgRegra, 'erro'); return; }
+    } catch (eRegra) { console.warn('Validação da inclusão de marcação:', eRegra); }
     try {
         const patch = { correcoes: correcoes, historico_edicoes: historico };
         await window.aplicarPatchPontoDiario(b.id, patch);
