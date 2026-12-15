@@ -7,7 +7,7 @@
 --   sac_manifestacoes  -> o que as pessoas enviam pelo QR Code
 --   sac_respostas      -> histórico das respostas da equipe
 --   eh_usuario_sac()   -> quem pode ver o SAC (Super Admin ou módulo SAC liberado)
---   sac_unidade_publica(uuid) -> a página pública descobre a unidade do QR
+--   sac_unidade_publica(text) -> a página pública descobre a unidade do QR
 --   sac_enviar(...)    -> a página pública grava a manifestação (sem login)
 -- =====================================================================
 
@@ -29,7 +29,7 @@ grant execute on function public.eh_usuario_sac() to authenticated;
 create table if not exists public.sac_manifestacoes (
   id            uuid primary key default gen_random_uuid(),
   protocolo     text not null unique default ('SAC-' || to_char(now(), 'YYMMDD') || '-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 5))),
-  unidade_id    uuid,
+  unidade_id    text,   -- id da unidade (unidades_oficiais.id é número): guardado como texto
   unidade_nome  text not null,
   empresa       text,
   tipo          text not null check (tipo in ('elogio', 'reclamacao', 'melhoria')),
@@ -40,6 +40,14 @@ create table if not exists public.sac_manifestacoes (
   criado_em     timestamptz not null default now(),
   atualizado_em timestamptz not null default now()
 );
+-- correção: a 1ª versão criou unidade_id como uuid, mas o id das unidades é número. Converte (a tabela está vazia/sem uso).
+do $$
+begin
+  if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'sac_manifestacoes' and column_name = 'unidade_id' and data_type = 'uuid') then
+    drop index if exists public.sac_manifestacoes_unidade_idx;
+    alter table public.sac_manifestacoes alter column unidade_id type text using unidade_id::text;
+  end if;
+end $$;
 create index if not exists sac_manifestacoes_criado_idx on public.sac_manifestacoes (criado_em desc);
 create index if not exists sac_manifestacoes_unidade_idx on public.sac_manifestacoes (unidade_id);
 
@@ -66,21 +74,25 @@ drop policy if exists sac_respostas_sac on public.sac_respostas;
 create policy sac_respostas_sac on public.sac_respostas
   for all to authenticated using (public.eh_usuario_sac()) with check (public.eh_usuario_sac());
 
+-- remove as versões antigas das funções (que recebiam uuid)
+drop function if exists public.sac_unidade_publica(uuid);
+drop function if exists public.sac_enviar(uuid, text, text, text, text);
+
 -- 4) a unidade lida do QR Code (devolve só o nome e a empresa, nada mais)
-create or replace function public.sac_unidade_publica(p_unidade uuid)
+create or replace function public.sac_unidade_publica(p_unidade text)
 returns jsonb language plpgsql stable security definer set search_path = public
 as $$
 declare v record;
 begin
-  select id, nome, empresa into v from public.unidades_oficiais where id = p_unidade and coalesce(ativo, true) = true;
+  select id, nome, empresa into v from public.unidades_oficiais where id::text = p_unidade and coalesce(ativo, true) = true;
   if not found then return jsonb_build_object('ok', false); end if;
   return jsonb_build_object('ok', true, 'id', v.id, 'nome', v.nome, 'empresa', v.empresa);
 end $$;
-revoke all on function public.sac_unidade_publica(uuid) from public;
-grant execute on function public.sac_unidade_publica(uuid) to anon, authenticated;
+revoke all on function public.sac_unidade_publica(text) from public;
+grant execute on function public.sac_unidade_publica(text) to anon, authenticated;
 
 -- 5) grava a manifestação vinda do QR Code (sem login). Valida tudo e limita abuso.
-create or replace function public.sac_enviar(p_unidade uuid, p_tipo text, p_mensagem text, p_nome text, p_email text)
+create or replace function public.sac_enviar(p_unidade text, p_tipo text, p_mensagem text, p_nome text, p_email text)
 returns jsonb language plpgsql security definer set search_path = public
 as $$
 declare
@@ -92,16 +104,16 @@ begin
   if char_length(v_msg) > 4000 then return jsonb_build_object('ok', false, 'erro', 'A mensagem está muito longa.'); end if;
   if v_mail !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' or char_length(v_mail) > 160 then return jsonb_build_object('ok', false, 'erro', 'Informe um e-mail válido.'); end if;
   if v_nome is not null and char_length(v_nome) > 120 then v_nome := left(v_nome, 120); end if;
-  select id, nome, empresa into v from public.unidades_oficiais where id = p_unidade and coalesce(ativo, true) = true;
+  select id, nome, empresa into v from public.unidades_oficiais where id::text = p_unidade and coalesce(ativo, true) = true;
   if not found then return jsonb_build_object('ok', false, 'erro', 'Unidade não encontrada. Leia o QR Code novamente.'); end if;
   -- limite simples contra spam: no máximo 5 envios por e-mail por hora
   select count(*) into v_recentes from public.sac_manifestacoes where email = v_mail and criado_em > now() - interval '1 hour';
   if v_recentes >= 5 then return jsonb_build_object('ok', false, 'erro', 'Você enviou várias mensagens seguidas. Tente de novo mais tarde.'); end if;
   insert into public.sac_manifestacoes (unidade_id, unidade_nome, empresa, tipo, mensagem, nome, email)
-  values (v.id, v.nome, v.empresa, p_tipo, v_msg, v_nome, v_mail) returning protocolo into v_prot;
+  values (v.id::text, v.nome, v.empresa, p_tipo, v_msg, v_nome, v_mail) returning protocolo into v_prot;
   return jsonb_build_object('ok', true, 'protocolo', v_prot);
 end $$;
-revoke all on function public.sac_enviar(uuid, text, text, text, text) from public;
-grant execute on function public.sac_enviar(uuid, text, text, text, text) to anon, authenticated;
+revoke all on function public.sac_enviar(text, text, text, text, text) from public;
+grant execute on function public.sac_enviar(text, text, text, text, text) to anon, authenticated;
 
 notify pgrst, 'reload schema';
