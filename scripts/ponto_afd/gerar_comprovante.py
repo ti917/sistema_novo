@@ -19,6 +19,7 @@ Uso (le do Supabase, so leitura; nao grava nada):
   SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... EMP_CNPJ=... EMP_RAZAO=... \
   python3 gerar_comprovante.py --nsr 123 [--inpi 0000...] [--saida pasta]
 """
+import textwrap
 import argparse, datetime as dt, hashlib, os, sys, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -50,7 +51,7 @@ def _quando(iso):
     return d.strftime("%d/%m/%Y"), d.strftime("%H:%M:%S") + " (UTC-03:00)"
 
 
-def montar_pdf(caminho, b, colab, emp, inpi="", h=""):
+def montar_pdf(caminho, b, colab, emp, inpi="", h="", postos=None):
     """b: linha de ponto_batidas; colab: dict(nome, cpf); emp: dict(cnpj, razao, local)."""
     data, hora = _quando(b["data_hora"])
     rascunho = not inpi
@@ -70,7 +71,7 @@ def montar_pdf(caminho, b, colab, emp, inpi="", h=""):
         ("NSR", str(int(b["nsr"]))),
         ("Empregador", str(emp.get("razao") or "-")),
         ("CNPJ do empregador", _cnpj(emp.get("cnpj"))),
-        ("Local da prestacao do servico", str(b.get("unidade") or emp.get("local") or "-")),
+        ("Local da prestacao do servico", afd.local_posto(b.get("unidade") or emp.get("local") or "-", postos)),
         ("Empregado", str(colab.get("nome") or "-")),
         ("CPF do empregado", _cpf(colab.get("cpf"))),
         ("Data da marcacao", data),
@@ -83,8 +84,10 @@ def montar_pdf(caminho, b, colab, emp, inpi="", h=""):
         c.drawString(30, y, k)
         c.setFont("Helvetica-Bold", 10)
         c.setFillColorRGB(0, 0, 0)
-        c.drawString(30, y - 12, v[:70])
-        y -= 31
+        partes = textwrap.wrap(v, 52) or ["-"]   # o texto do posto (ate 100 caracteres) pode ocupar 2 linhas
+        for i, parte in enumerate(partes):
+            c.drawString(30, y - 12 - 11 * i, parte)
+        y -= 31 + 11 * (len(partes) - 1)
     c.setFont("Helvetica", 8)
     c.setFillColorRGB(0.35, 0.4, 0.5)
     c.drawString(30, y, "Hash SHA-256 da marcacao")
@@ -115,7 +118,7 @@ def main():
         raise SystemExit("colaborador sem CPF cadastrado — comprovante nao gerado.")
     os.makedirs(a.saida, exist_ok=True)
     nome = os.path.join(a.saida, "comprovante_NSR%09d%s.pdf" % (a.nsr, "" if a.inpi else "_RASCUNHO"))
-    print("hash:", montar_pdf(nome, b, colab, emp, a.inpi, hash_marcacao(sb, b)))
+    print("hash:", montar_pdf(nome, b, colab, emp, a.inpi, hash_marcacao(sb, b), afd.carregar_postos(sb)))
     print("gerado:", nome)
 
 

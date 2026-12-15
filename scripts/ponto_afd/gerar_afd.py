@@ -102,7 +102,60 @@ def hash_anterior_ao_periodo(sb, primeiro_nsr):
     return h[int(antes[-1]["nsr"])]
 
 
-def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_inicial=""):
+def resumo_endereco(end):
+    """'Rua X, 123, Bairro, Cidade - SP, CEP 00000-000' -> 'RUA X, 123 - CIDADE/SP' (best effort, sem inventar nada)."""
+    e = re.sub(r"[\s,;-]*\bCEP\b[\s:]*[\d.\-]*", "", str(end or ""), flags=re.I).strip(" ,;-")
+    partes = [x.strip() for x in e.split(",") if x.strip()]
+    if not partes:
+        return ""
+    rua = partes[0]
+    numero = ""
+    if len(partes) > 1 and re.match(r"^(n[o\u00ba\u00b0.]*\s*)?(\d+[A-Za-z]?|s/?n)$", partes[1], re.I):
+        numero = re.sub(r"^n[o\u00ba\u00b0.]*\s*", "", partes[1], flags=re.I)
+    cidade = ""
+    m = re.search(r"([^,/\-]+?)\s*[-/]\s*([A-Za-z]{2})\s*$", e)
+    if m:
+        cidade = m.group(1).strip() + "/" + m.group(2).upper()
+    elif len(partes) > 2:
+        cidade = partes[-1]
+    out = rua + (", " + numero if numero else "")
+    if cidade:
+        out += " - " + cidade
+    return out.upper()
+
+
+def texto_posto(nome, endereco, limite=100):
+    """Texto do local de prestacao do servico (parecer de 15/12/2026): 'HOSPITAL X - RUA Y, N - CIDADE/UF', ate 100
+    caracteres. O MESMO texto vai no AFD (tipo 2), no comprovante e no espelho. Sem endereco cadastrado, usa so o nome."""
+    nome = str(nome or "").strip().upper()
+    resumo = resumo_endereco(endereco)
+    if not resumo:
+        return nome[:limite]
+    sobra = limite - len(" - ") - len(resumo)
+    if sobra < 10:  # endereco muito longo: corta o endereco, nunca o nome inteiro
+        resumo = resumo[:max(10, limite - len(" - ") - min(len(nome), 40))].rstrip(" ,-")
+        sobra = limite - len(" - ") - len(resumo)
+    return (nome[:max(sobra, 0)].rstrip(" -") + " - " + resumo)[:limite]
+
+
+def carregar_postos(sb):
+    """{nome da unidade (maiusculo, sem espaco extra): texto do posto}. Somente leitura."""
+    postos = {}
+    try:
+        for u in sb.select("unidades_oficiais", "select=nome,endereco&ativo=eq.true"):
+            if u.get("nome"):
+                postos[str(u["nome"]).strip().upper()] = texto_posto(u["nome"], u.get("endereco"))
+    except Exception as ex:  # sem a lista, o AFD sai com o nome da unidade (como antes)
+        print("AVISO: nao consegui ler unidades_oficiais para o texto do posto:", type(ex).__name__)
+    return postos
+
+
+def local_posto(local, postos):
+    chave = str(local or "").strip().upper()
+    return (postos or {}).get(chave) or str(local or "")
+
+
+def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_inicial="", postos=None):
     """emp: dict(cnpj, razao, local, cpf_resp). Retorna (texto, contagens, ultimo_nsr)."""
     cnpj = num(emp["cnpj"], 14)
     linhas = []  # (nsr, texto)
@@ -115,7 +168,7 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_in
         if t == 2:
             corpo = (nsr + "2" + dh(ev["data_hora"]) + num(d.get("cpf_resp") or emp.get("cpf_resp"), 14)
                      + "1" + cnpj + num(d.get("cno"), 14) + alfa(d.get("razao") or emp["razao"], 150)
-                     + alfa(d.get("local") or emp.get("local"), 100))
+                     + alfa(local_posto(d.get("local") or emp.get("local"), postos), 100))
             linhas.append((ev["nsr"], com_crc(corpo)))
         elif t == 5:
             corpo = (nsr + "5" + dh(ev["data_hora"]) + alfa(d.get("operacao", "I"), 1)
@@ -591,7 +644,8 @@ def main():
     gerado = dt.datetime.now(FUSO)
     primeiro = min([int(b["nsr"]) for b in batidas], default=None)
     hash_ini = hash_anterior_ao_periodo(sb, primeiro)
-    texto, cont, _ = montar_afd(emp, eventos, batidas, perfis, a.ini, a.fim, gerado, a.inpi, hash_ini)
+    postos = carregar_postos(sb)
+    texto, cont, _ = montar_afd(emp, eventos, batidas, perfis, a.ini, a.fim, gerado, a.inpi, hash_ini, postos)
     print("registros por tipo:", cont)
     if not a.inpi:
         print("AVISO: sem numero de registro no INPI — arquivo e um RASCUNHO, nao serve para fiscalizacao.")

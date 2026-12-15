@@ -6513,7 +6513,7 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
 
             <div id="ponto-modo-tolerancia" class="hidden">
                 <p style="font-size: 0.82rem; color: var(--cor-texto-secundario); margin-bottom: 15px;">
-                    Define a tolerância de atraso/adiantamento usada no cálculo do ponto. Pode configurar por unidade, ou deixar em "Todas" como padrão geral pra quem não tiver regra própria.
+                    Define a tolerância de atraso/adiantamento usada no cálculo do ponto. Pode configurar por unidade, ou deixar em "Todas" como padrão geral pra quem não tiver regra própria. Regra da lei (CLT art. 58, §1º): se qualquer marcação passar de 5 minutos, ou a soma do dia passar de 10 minutos, conta como extra ou atraso todo o tempo que excede a jornada naquele dia, e não só o que passou da tolerância.
                 </p>
                 <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end; margin-bottom: 20px;">
                     <div style="max-width: 260px; flex:1; min-width:200px;">
@@ -128668,9 +128668,9 @@ window.abrirDetalhesEscalaPontoDia = function(dataStr) {
 // =========================================================================
 // =========================================================================
 // TOLERÂNCIA DO PONTO (config_tolerancia_ponto) — mesma ideia do Ponto Mais:
-//  • "Por registro": cada batida (entrada, ida e volta da refeição, saída) que difere do horário PREVISTO em
-//    até N minutos conta como no horário. Passou de N: conta o tempo real inteiro.
-//  • "Acumulada": soma os desvios do dia; se o total fica dentro de N, nada é cobrado nem creditado.
+//  • Regra (CLT art. 58 §1º, parecer de 15/12/2026): cada batida (entrada, ida e volta da refeição, saída) pode
+//    variar até 5 min do horário PREVISTO e a soma do dia até 10 min; dentro disso conta como no horário.
+//    Passou de qualquer um dos dois limites: conta o tempo real do dia todo (extra/atraso inteiro).
 //  • "Aplicar pro intervalo" decide se ida/volta da refeição entram nessa conta.
 // Devolve os minutos a SOMAR no tempo trabalhado do dia (positivo ou negativo). Sem configuração = 0.
 // =========================================================================
@@ -128716,31 +128716,60 @@ window.pontoCorrecaoTolerancia = function(cfg, horarioTxt, refeicao, ent1, sai1,
                 const bD = minEntre(sai1, ent2) - 60; regs.push({ dev: bD, efeito: -bD });
             }
         }
-        // CLT art. 58, §1º (parecer da advogada, 04/12/2026): tolerância de no máximo 5 min por marcação e 10 min no dia.
-        const N = Math.min(cfg.min, cfg.tipo === 'acumulada' ? 10 : 5);
-        if (cfg.tipo === 'acumulada') {
-            // 01/12/2026: "Acumulada na jornada" igual ao Ponto Mais — olha o SALDO LÍQUIDO do dia (trabalhado x meta).
-            // Se a diferença (a mais ou a menos) ficar dentro de N minutos, o dia fecha certinho na meta; passou de N, conta o real.
-            // (Antes somava o valor absoluto de cada batida, então 13 min cedo + 4 min cedo na saída dava 17 e estourava a tolerância
-            // mesmo com apenas 9 min de saldo no dia.) Sem "aplicar pro intervalo", o intervalo é considerado o previsto.
-            const spanPrev = ((S2 - S1) % 1440 + 1440) % 1440;
-            let durPrevRef = 60;
-            if (refeicao && refeicao.inicio && refeicao.fim) {
-                const a2 = refeicao.inicio.split(':').map(Number), b2 = refeicao.fim.split(':').map(Number);
-                const dd = (b2[0] * 60 + b2[1]) - (a2[0] * 60 + a2[1]);
-                if (dd > 0) durPrevRef = dd;
-            }
-            const metaDia = spanPrev - durPrevRef;
-            const intervaloReal = (cfg.aplicarIntervalo && sai1 && ent2) ? minEntre(sai1, ent2) : durPrevRef;
-            const trabDia = minEntre(ent1, sai2) - intervaloReal;
-            const liquido = trabDia - metaDia;
-            return Math.abs(liquido) <= N ? -liquido : 0;
-        }
-        // Passou de 10 min somados no dia, a tolerância não vale: conta o tempo real (Súmula 366 do TST).
-        const somaTol = regs.reduce(function(t, r) { return t + (r.dev !== 0 && Math.abs(r.dev) <= N ? Math.abs(r.dev) : 0); }, 0);
-        if (somaTol > 10) return 0;
-        return -regs.reduce(function(t, r) { return t + (Math.abs(r.dev) <= N ? r.efeito : 0); }, 0);
+        // CLT art. 58, §1º + Súmula 366 do TST (parecer da advogada, 15/12/2026):
+        //  • cada marcação pode variar até 5 min e a soma das variações do DIA até 10 min;
+        //  • dentro dos dois limites, as variações não contam nem são descontadas (o dia fecha na meta);
+        //  • se QUALQUER marcação passar de 5 min, ou a soma do dia passar de 10, a tolerância deixa de valer
+        //    pro dia todo: conta como extra (ou atraso) TODO o tempo que exceder a jornada, não só o que passou da tolerância.
+        // Vale igual para os dois tipos de tolerância ("por registro" e "acumulada"); o valor configurado só pode apertar o limite, nunca passar de 5.
+        const N = Math.min(cfg.min, 5), LIMITE_DIA = 10;
+        const comVar = regs.filter(function(r) { return r.dev !== 0; });
+        if (comVar.some(function(r) { return Math.abs(r.dev) > N; })) return 0;
+        const somaVar = comVar.reduce(function(t, r) { return t + Math.abs(r.dev); }, 0);
+        if (somaVar > LIMITE_DIA) return 0;
+        return -regs.reduce(function(t, r) { return t + r.efeito; }, 0);
     } catch (e) { return 0; }
+};
+
+
+// ---------------------------------------------------------------------------------------------------------
+// TEXTO DO POSTO (local da prestação do serviço) — parecer da advogada, 15/12/2026:
+// "HOSPITAL X - RUA Y, Nº - CIDADE/UF", até 100 caracteres. É o MESMO texto do AFD (tipo 2) e do comprovante
+// (scripts/ponto_afd/gerar_afd.py, texto_posto) — se mudar aqui, mude lá. Sem endereço cadastrado usa só o nome.
+// ---------------------------------------------------------------------------------------------------------
+window.postosPontoCache = null;
+window.resumoEnderecoPosto = function(end) {
+    const e = String(end || '').replace(/[\s,;-]*\bCEP\b[\s:]*[\d.\-]*/i, '').replace(/^[\s,;-]+|[\s,;-]+$/g, '');
+    const partes = e.split(',').map(function(x) { return x.trim(); }).filter(Boolean);
+    if (!partes.length) return '';
+    const rua = partes[0];
+    let numero = '';
+    if (partes.length > 1 && /^(n[oº°.]*\s*)?(\d+[A-Za-z]?|s\/?n)$/i.test(partes[1])) numero = partes[1].replace(/^n[oº°.]*\s*/i, '');
+    let cidade = '';
+    const m = e.match(/([^,\/\-]+?)\s*[-\/]\s*([A-Za-z]{2})\s*$/);
+    if (m) cidade = m[1].trim() + '/' + m[2].toUpperCase();
+    else if (partes.length > 2) cidade = partes[partes.length - 1];
+    return (rua + (numero ? ', ' + numero : '') + (cidade ? ' - ' + cidade : '')).toUpperCase();
+};
+window.textoPostoPonto = function(nome, endereco) {
+    const LIM = 100, n = String(nome || '').trim().toUpperCase();
+    let resumo = window.resumoEnderecoPosto(endereco);
+    if (!resumo) return n.slice(0, LIM);
+    let sobra = LIM - 3 - resumo.length;
+    if (sobra < 10) { resumo = resumo.slice(0, Math.max(10, LIM - 3 - Math.min(n.length, 40))).replace(/[\s,-]+$/, ''); sobra = LIM - 3 - resumo.length; }
+    return (n.slice(0, Math.max(sobra, 0)).replace(/[\s-]+$/, '') + ' - ' + resumo).slice(0, LIM);
+};
+window.carregarPostosPonto = async function() {
+    if (window.postosPontoCache) return;
+    window.postosPontoCache = {};
+    try {
+        const r = await supabaseClient.from('unidades_oficiais').select('nome, endereco').eq('ativo', true);
+        ((r && r.data) || []).forEach(function(u) { if (u.nome) window.postosPontoCache[String(u.nome).trim().toUpperCase()] = window.textoPostoPonto(u.nome, u.endereco); });
+    } catch (e) { window.postosPontoCache = null; console.warn('Texto do posto indisponível (uso o nome da unidade):', e); }
+};
+window.postoDaUnidade = function(unidade) {
+    const k = String(unidade || '').trim().toUpperCase();
+    return (window.postosPontoCache && window.postosPontoCache[k]) || String(unidade || '-');
 };
 
 window.fmtSaldoPonto = function(min) {
@@ -130002,12 +130031,14 @@ window.baixarPdfRelatorioAdmin = async function() {
                 doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(0, 35, 71);
                 doc.text(g, MARGEM, ALTURA_CABECALHO + 5);
                 doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor(71, 85, 105);
-                doc.text('Unidade: ' + (info.unidade || '-') + '   |   Cargo: ' + (info.cargo || '-') + '   |   Empresa: ' + (info.empresa || '-'), MARGEM, ALTURA_CABECALHO + 9.5);
+                // Portaria 671: local da prestação do serviço = mesmo texto do AFD (tipo 2) e do comprovante (hospital + endereço resumido)
+                doc.text('Local da prestação do serviço: ' + (info.posto || info.unidade || '-'), MARGEM, ALTURA_CABECALHO + 8.8);
+                doc.text('Cargo: ' + (info.cargo || '-') + '   |   Empresa: ' + (info.empresa || '-'), MARGEM, ALTURA_CABECALHO + 11.7);
                 const _cpfF = String(info.cpf || '').length === 11 ? String(info.cpf).replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4') : '-';
                 const _admF = /^\d{4}-\d{2}-\d{2}/.test(String(info.admissao || '')) ? String(info.admissao).slice(8, 10) + '/' + String(info.admissao).slice(5, 7) + '/' + String(info.admissao).slice(0, 4) : (info.admissao || '-');
                 // Portaria 671, art. 84: o espelho traz CPF, data de admissão, cargo e horário contratual.
                 const _horF = (linhasG.map(function(l) { return l._info && l._info.horario; }).find(Boolean)) || '-';
-                doc.text('CPF: ' + _cpfF + '   |   Admissão: ' + _admF + '   |   Horário contratual: ' + _horF, MARGEM, ALTURA_CABECALHO + 12.8);
+                doc.text('CPF: ' + _cpfF + '   |   Admissão: ' + _admF + '   |   Horário contratual: ' + _horF, MARGEM, ALTURA_CABECALHO + 14.6);
 
                 // Resumo do período (caixinhas)
                 const diasComBatida = linhasG.filter(l => limpa(l.ent1) !== '-' && limpa(l.ent1) !== '').length;
@@ -130023,7 +130054,7 @@ window.baixarPdfRelatorioAdmin = async function() {
                     ['Débito', window.relMinToHr(somaMinG('debito')), [185, 28, 28]],
                     ['Saldo do período', saldoFinalTxt, /^-/.test(saldoFinalTxt) ? [185, 28, 28] : [21, 128, 61]]
                 ];
-                const yCx = ALTURA_CABECALHO + 15.5, hCx = 10, gapCx = 2;
+                const yCx = ALTURA_CABECALHO + 17.4, hCx = 10, gapCx = 2;
                 const wCx = (larguraPagina - MARGEM * 2 - gapCx * (caixas.length - 1)) / caixas.length;
                 caixas.forEach(function(cx, i) {
                     const x = MARGEM + i * (wCx + gapCx);
@@ -130755,6 +130786,7 @@ window.gerarRelatorioAdmin = async function() {
             ]);
 
             await window.pontoCarregarTolerancias();
+            await window.carregarPostosPonto();
             const fechamentosBHEsp = rFechBH.data || [];
             const hojeIsoEsp = window.dataSPPontoWhatsapp(new Date().toISOString());
             const pontosPorChave = {};
@@ -131097,7 +131129,7 @@ window.gerarRelatorioAdmin = async function() {
                         _editadosCampos: camposEditadosDia,
                         _min: { credito: credito, debito: debito, intervalo: minIntervalo, normais: normais, he50: he50, he100: he100, noturno: minNoturno },
                         _grupo: colab.nome,
-                        _info: { horario: horarioDiaTxt || '', cpf: String((colab.dados_admissao && colab.dados_admissao.cpf) || '').replace(/\D/g, ''), admissao: (colab.dados_admissao && ((colab.dados_admissao.jornada && colab.dados_admissao.jornada.data_inicio) || colab.dados_admissao.data_inicio)) || '', unidade: colab.unidade || '-', cargo: (colab.dados_admissao && colab.dados_admissao.cargo) || '-', empresa: (/^SOUL( GEST[ÃA]O)?$/i.test(String(colab.empresa || '').trim()) ? 'SOUL FACILITIES LTDA' : (colab.empresa || '-')) }
+                        _info: { horario: horarioDiaTxt || '', cpf: String((colab.dados_admissao && colab.dados_admissao.cpf) || '').replace(/\D/g, ''), admissao: (colab.dados_admissao && ((colab.dados_admissao.jornada && colab.dados_admissao.jornada.data_inicio) || colab.dados_admissao.data_inicio)) || '', unidade: colab.unidade || '-', posto: window.postoDaUnidade(colab.unidade), cargo: (colab.dados_admissao && colab.dados_admissao.cargo) || '-', empresa: (/^SOUL( GEST[ÃA]O)?$/i.test(String(colab.empresa || '').trim()) ? 'SOUL FACILITIES LTDA' : (colab.empresa || '-')) }
                     });
                 });
             });
