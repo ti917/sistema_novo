@@ -611,13 +611,48 @@ async function fast(spec){const [key,id,st0]=spec.split('|');const rec=S[key].fi
   if(st==='Aprovado'&&key==='compras'){st='Enviado ao Financeiro';d.aprovadoEm=today()}
   d.status=st;const er=fluxo(d,rec);if(er){toast(er);return}
   try{await aplicar(key,id,d,rec);toast('Atualizado');if(st==='Aguardando aprovação')showPedido(key,{...d,id})}catch(e){}}
+const RC={d:{},carregando:false,t:0};
+async function carregarResumoCot(){
+  RC.carregando=true;
+  try{
+    const recs=FLUX_KEYS.includes('compras')?S.compras.filter(r=>r.cotacaoId&&parado(r)):[];
+    const ids=[...new Set(recs.map(r=>r.cotacaoId))];const d={};
+    if(ids.length){
+      const [it,cv]=await Promise.all([sb.from('cotacao_itens').select('id,cotacao_id,quantidade').in('cotacao_id',ids),sb.from('cotacao_convites').select('id,cotacao_id,fornecedor_nome').in('cotacao_id',ids)]);
+      if(it.error)throw it.error;if(cv.error)throw cv.error;
+      const cids=(cv.data||[]).map(x=>x.id);let rs=[];
+      if(cids.length){const r=await sb.from('cotacao_respostas').select('convite_id,item_id,valor_unitario,conteudo_qtd,indisponivel').in('convite_id',cids);if(r.error)throw r.error;rs=r.data||[]}
+      recs.forEach(rec=>{
+        const itens=(it.data||[]).filter(x=>x.cotacao_id===rec.cotacaoId),cvs=(cv.data||[]).filter(x=>x.cotacao_id===rec.cotacaoId);
+        const respConv=new Set();let total=0,cob=0;const forn={};
+        itens.forEach(i=>{
+          let best=null;
+          cvs.forEach(c=>{const r=rs.find(x=>x.convite_id===c.id&&x.item_id===i.id);const pp=ppOf(r);if(pp!=null){respConv.add(c.id);if(!best||pp<best.pp)best={pp,raw:Number(r.valor_unitario),nome:c.fornecedor_nome}}});
+          const m=(rec.ml||{})[i.id];if(m&&Number(m.valor)>0){const pp=Number(m.valor);if(!best||pp<best.pp)best={pp,raw:pp,nome:'Mercado Livre'}}
+          if(best){cob++;total+=best.raw*Number(i.quantidade);forn[best.nome]=(forn[best.nome]||0)+1}
+        });
+        d[rec.id]={conv:cvs.length,resp:respConv.size,itens:itens.length,cob,total,forn};
+      });
+    }
+    RC.d=d;
+  }catch(e){RC.d={};RC.erro=msgErro(e)}
+  RC.carregando=false;RC.t=Date.now();render();
+}
+function cotCell(r){
+  if(!r.cotacaoId)return (r.cotForn&&r.cotForn.length)||r.cotML?'<span class="muted small">Cotação ainda não enviada</span>':'<span class="muted small">Sem cotação</span>';
+  const x=RC.d[r.id];
+  const btn=`<button class="btn" type="button" data-cotver="${esc(r.id)}" style="margin-top:4px"><i class="fa-solid fa-scale-balanced"></i> Ver cotação / pedido</button>`;
+  if(!x)return (RC.carregando?'<span class="muted small">Carregando…</span>':'<span class="muted small">Cotação aberta</span>')+'<br>'+btn;
+  const forn=Object.entries(x.forn).sort((a,b)=>b[1]-a[1]).map(([n,q])=>esc(n)+' ('+q+')').join(', ');
+  return `<div class="small"><span class="chip ${x.resp===x.conv&&x.conv?'ok':'warn'}">${x.resp} de ${x.conv} responderam</span></div>${x.cob?`<div class="small" style="margin-top:4px"><b>Menor total: ${fmt(x.total)}</b>${x.cob<x.itens?` <span class="muted">(${x.cob} de ${x.itens} itens com preço)</span>`:''}<div class="muted">${forn}</div></div>`:'<div class="muted small" style="margin-top:4px">Ninguém respondeu ainda</div>'}${btn}`;
+}
 function viewFila(){
   const ap=cfg().aprovacao;
   const its=[];FLUX_KEYS.forEach(k=>S[k].filter(inUnit).forEach(r=>{if(parado(r))its.push({k,r})}));
   const por=p=>its.filter(x=>parado(x.r)===p).sort((a,b)=>diasDesde(desde(b.r))-diasDesde(desde(a.r)));
   const antigo=its.reduce((m,x)=>Math.max(m,diasDesde(desde(x.r))),0);
   const bloco=p=>{const l=por(p);return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px"><h3 style="margin:0">${p==='Aprovador'?'Aprovação':p} <span class="muted small">· ${esc(pessoaTxt(p))}</span></h3><span class="chip ${l.length?'warn':'ok'}">${l.length} pedido(s)</span></div>
-    ${l.length?`<div class="tw"><table><thead><tr><th>Pedido</th><th>Urgência</th><th>Enviado</th><th class="n">Parado</th><th>Ação</th></tr></thead><tbody>${l.map(({k,r})=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span> <b>${esc(r.item||r.equipamento)}</b><div class="muted small">${esc(unitName(r.unidade))}${r.setor?' · '+esc(r.setor):''}${r.solicitante?' · solic.: '+esc(r.solicitante):''}</div>${chip(r.status)}</td><td>${chip(r.urgencia||'Média')}</td><td class="small">Aprovação: ${br(r.envioAprov)}<br>Financeiro: ${br(r.envioFin)}</td><td class="n"><b>${diasDesde(desde(r))}</b> dia(s)</td><td>${acoesFila(k,r)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Nada parado aqui.</div>'}</div>`};
+    ${l.length?`<div class="tw"><table><thead><tr><th>Pedido</th><th>Urgência</th><th>Enviado</th><th class="n">Parado</th><th>Cotação</th><th>Ação</th></tr></thead><tbody>${l.map(({k,r})=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span> <b>${esc(r.item||r.equipamento)}</b><div class="muted small">${esc(unitName(r.unidade))}${r.setor?' · '+esc(r.setor):''}${r.solicitante?' · solic.: '+esc(r.solicitante):''}</div>${chip(r.status)}</td><td>${chip(r.urgencia||'Média')}</td><td class="small">Aprovação: ${br(r.envioAprov)}<br>Financeiro: ${br(r.envioFin)}</td><td class="n"><b>${diasDesde(desde(r))}</b> dia(s)</td><td>${k==='compras'?cotCell(r):'<span class="muted small">—</span>'}</td><td>${acoesFila(k,r)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Nada parado aqui.</div>'}</div>`};
   return `<div class="kpis">${ap?kpi('Aguardando aprovação',por('Aprovador').length,por('Aprovador').length>0):''}${kpi('No Financeiro',por('Financeiro').length,por('Financeiro').length>0)}${kpi('Com o solicitante',por('Solicitante').length)}${kpi('Mais antigo (dias)',antigo,antigo>3)}</div>
   <div class="card"><div class="muted small">${ap?'Fluxo atual: quem solicita envia para aprovação de <b>'+esc(aprovNomes()||'(ninguém configurado)')+'</b>; depois de aprovado, o pedido vai para o Financeiro.':'A aprovação está <b>desligada</b>: o pedido vai direto da solicitação para o Financeiro.'} Aqui você vê com quem cada pedido está parado e há quantos dias.</div></div>
   ${ap?bloco('Aprovador'):''}${bloco('Financeiro')}${bloco('Solicitante')}`}
@@ -1062,7 +1097,7 @@ function render(){
   $('#view').innerHTML=pagHead()+(tab==='geral'?atalhos():'')+(tab==='geral'?viewGeral():tab==='fila'?viewFila():tab==='projetos'?viewProjetos():tab==='unidades'?viewUnidades():tab==='colaboradores'?viewColab():tab==='crachas'?viewCrachas():tab==='config'?viewConfig():tab==='tarefas'?viewTarefas():tab==='fornecedores'?viewForn():viewLista(tab));
   if(tab==='tarefas')ligarTarefas();
   if(tab==='fornecedores')ligarForn();
-  if(tab==='colaboradores'){ligarEquipe();if(!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos()}
+  if(tab==='fila'&&!RC.carregando&&Date.now()-RC.t>15000)carregarResumoCot();if(tab==='colaboradores'){ligarEquipe();if(!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos()}
   const q=$('#q');if(q){q.oninput=()=>{F.q=q.value.trim().toLowerCase();render()};if(keep){q.focus();q.setSelectionRange(q.value.length,q.value.length)}}
   const fs=$('#fst');if(fs)fs.onchange=()=>{F.st=fs.value;render()};
   const cs=$('#cfg-salvar');if(cs)cs.onclick=async()=>{
@@ -1071,7 +1106,7 @@ function render(){
     try{await put('config',CFG_ID,{aprovacao:ap,aprovadores:lista});toast('Configuração salva')}catch(e){}};
 }
 $('#view').addEventListener('change',async e=>{const i=e.target.closest('[data-qtd],[data-ctr]');if(!i)return;const campo=i.dataset.ctr!==undefined?'contratado':'funcionarios';const p=S.postos.find(x=>x.id===(i.dataset.ctr??i.dataset.qtd));if(!p)return;const v=i.value===''?'':Math.max(0,Math.round(Number(i.value)));try{await put('postos',p.id,{...p,[campo]:v})}catch(er){}});
-$('#view').onclick=e=>{if(e.target.closest('input'))return;const td=e.target.closest('[data-tdone]');if(td){tarefaToggle(td.dataset.tdone);return}const sb=e.target.closest('[data-sub]');if(sb){sub=sb.dataset.sub;F.q='';F.st='';render();return}const pd=e.target.closest('[data-pdf]');if(pd){const [pk,pid]=pd.dataset.pdf.split('|');const pr=S[pk].find(x=>x.id===pid);if(pr)pedidoPDF(pk,{...pr,envioDaniela:pr.envioDaniela||today()});return}const cp=e.target.closest('[data-comp]');if(cp){const ur=S.uniformes.find(x=>x.id===cp.dataset.comp);if(ur)comprovantePDF([ur],'comprovante-uniforme-'+slugf(ur.nome));return}
+$('#view').onclick=e=>{if(e.target.closest('input'))return;const cv0=e.target.closest('[data-cotver]');if(cv0){abrirCotacao(cv0.dataset.cotver);return}const td=e.target.closest('[data-tdone]');if(td){tarefaToggle(td.dataset.tdone);return}const sb=e.target.closest('[data-sub]');if(sb){sub=sb.dataset.sub;F.q='';F.st='';render();return}const pd=e.target.closest('[data-pdf]');if(pd){const [pk,pid]=pd.dataset.pdf.split('|');const pr=S[pk].find(x=>x.id===pid);if(pr)pedidoPDF(pk,{...pr,envioDaniela:pr.envioDaniela||today()});return}const cp=e.target.closest('[data-comp]');if(cp){const ur=S.uniformes.find(x=>x.id===cp.dataset.comp);if(ur)comprovantePDF([ur],'comprovante-uniforme-'+slugf(ur.nome));return}
   if(e.target.closest('[data-compall]')){const L=uLista();comprovantePDF(L,'comprovantes-uniforme-'+today());return}
   if(e.target.closest('[data-solpdf]')){solicitacaoPDF(uLista());return}
   const em_=e.target.closest('[data-eqm]');if(em_){EQ.modo=em_.dataset.eqm;if(em_.dataset.ctrec){CT.carregado=false;CT.erro='';carregarContratos();return}if(EQ.modo==='equipe'&&(!EQ.carregado||em_.dataset.eqrec))carregarEquipe();else if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando)carregarContratos();else render();return}const ee_=e.target.closest('[data-eqesc]');if(ee_){abrirEscalaMes(ee_.dataset.eqesc);return}const fn_=e.target.closest('[data-fnew]');if(fn_){abrirForn();return}const fe_=e.target.closest('[data-fedit]');if(fe_){abrirForn(FORN.find(x=>x.id===fe_.dataset.fedit));return}const nt=e.target.closest('[data-newtask]');if(nt){const pj=S.projetos.find(x=>x.id===nt.dataset.newtask);openForm(SCH.tarefas,null,{projeto:nt.dataset.newtask,unidade:pj?pj.unidade:''});return}const fa=e.target.closest('[data-fast]');if(fa){fast(fa.dataset.fast);return}const n=e.target.closest('[data-new]');if(n){openForm(SCH[n.dataset.new]);return}
