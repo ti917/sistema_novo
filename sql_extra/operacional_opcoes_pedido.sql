@@ -11,6 +11,8 @@
 --        - todas as opções do Operacional por item (link, fornecedor, descrição, valor) em cotacao_opcoes,
 --          com a ESCOLHIDA marcada;
 --        - a opção escolhida de cada item já preenchida em compras_pedido_valores (fornecedor + valor).
+--   3) Libera a Clara (service_role) a chamar a função: é o que permite aprovar pelo botão do WhatsApp e o pedido
+--      já seguir ao Financeiro. Usuários comuns continuam precisando de acesso ao Operacional.
 --   Se algum passo extra falhar, o pedido É ENVIADO do mesmo jeito e o Financeiro cota como antes.
 --
 -- PRA DESFAZER: rode de novo o trecho "op_enviar_ao_financeiro" do sql_extra/operacional.sql.
@@ -41,7 +43,10 @@ declare
     v_ch     jsonb;
     v_op_k   int := 0;
 begin
-    if not public.eh_admin_operacional() then raise exception 'Sem permissão'; end if;
+    -- usuário do sistema com acesso ao Operacional OU a Clara (service_role) enviando um pedido aprovado pelo WhatsApp
+    if not (public.eh_admin_operacional() or coalesce(auth.jwt()->>'role', current_setting('request.jwt.claim.role', true), '') = 'service_role') then
+        raise exception 'Sem permissão';
+    end if;
     select * into r from public.op_registros where id = p_registro and colecao = 'compras';
     if not found then raise exception 'Pedido não encontrado'; end if;
     -- já enviado antes: devolve o mesmo pedido (não duplica)
@@ -175,3 +180,4 @@ begin
 end $$;
 revoke all on function public.op_enviar_ao_financeiro(uuid) from public, anon;
 grant execute on function public.op_enviar_ao_financeiro(uuid) to authenticated;
+grant execute on function public.op_enviar_ao_financeiro(uuid) to service_role;
