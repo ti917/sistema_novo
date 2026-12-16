@@ -12848,6 +12848,7 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
                 <select id="filtro-extrato-status-bh" style="width: 100%; padding: 12px 15px 12px 45px; border-radius: 8px; border: 1px solid rgba(79, 195, 247, 0.5); background: var(--cor-fundo-input); color: var(--cor-texto-principal); outline: none; font-weight: 500; appearance: none; cursor: pointer; height: 45px;" onchange="window.filtrarExtratoBHAdminVisual()">
                     <option value="Todos" selected>Todos os Saldos</option>
                     <option value="Vencidos" style="color: #ff4d4d; font-weight: bold;">⚠️ Somente Horas Vencidas</option>
+                    <option value="LimiteBH" style="color: #ffc107; font-weight: bold;">Somente fora do limite do banco</option>
                     <option value="Rescisao" style="color: #ff9800; font-weight: bold;">📅 Somente em Rescisão / Desligados</option>
                 </select>
                 <i class="fa-solid fa-chevron-down" style="position: absolute; right: 15px; top: 50%; transform: translateY(-50%); font-size: 0.8rem; color: #4fc3f7; pointer-events: none; left: auto;"></i>
@@ -102790,6 +102791,24 @@ window.abrirModalConfigBH = async function() {
                             </div>
                             <small style="color: var(--cor-texto-secundario); display: block; margin-top: 8px;">A cada <b>fechamento de ciclo</b> a partir da data de início, os saldos anteriores vencem e um novo ciclo zerado começa.</small>
                         </div>
+
+                        <div style="display:flex; gap:12px; margin-top:14px;">
+                            <div class="form-group" style="margin-bottom:0; flex:1;">
+                                <label style="color:#28a745;">Limite positivo (opcional)</label>
+                                <div class="input-wrapper">
+                                    <input type="number" id="cfg-bh-limite-pos" min="0" max="999" step="1" placeholder="sem limite" style="padding-right:38px;">
+                                    <span style="position:absolute; right:12px; top:50%; transform:translateY(-50%); color:var(--cor-texto-secundario);">h</span>
+                                </div>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0; flex:1;">
+                                <label style="color:#ff4d4d;">Limite negativo (opcional)</label>
+                                <div class="input-wrapper">
+                                    <input type="number" id="cfg-bh-limite-neg" min="0" max="999" step="1" placeholder="sem limite" style="padding-right:38px;">
+                                    <span style="position:absolute; right:12px; top:50%; transform:translateY(-50%); color:var(--cor-texto-secundario);">h</span>
+                                </div>
+                            </div>
+                        </div>
+                        <small style="color: var(--cor-texto-secundario); display: block; margin-top: 8px;">Em horas. Quando o saldo de alguém passar do limite, o Extrato mostra um aviso na linha. O limite <b>não altera</b> nenhum saldo. Deixe em branco para não ter limite.</small>
                     </div>
 
                     <button type="submit" id="btn-salvar-cfg-bh" class="btn-success" style="width: 100%; height: 50px; background-color: #4fc3f7; color: #000; border: none; font-weight: bold; margin-top: 15px;">
@@ -102819,18 +102838,32 @@ window.abrirModalConfigBH = async function() {
         const configObj = usaBanco
             ? { unidade: unidade, usa_banco: true, dias_validade: diasValidade, data_inicio_ciclo: dataInicioCiclo }
             : { unidade: unidade, usa_banco: false };
+        // Limites (opcionais, em horas): só vão no salvamento se foram preenchidos ou se a coluna já existe no banco
+        const lerLimiteBH = function(id) { const v = document.getElementById(id).value; if (v === '' || v === null) return null; const n = parseInt(v, 10); return (isNaN(n) || n < 0) ? null : Math.min(n, 999); };
+        const limPosBH = lerLimiteBH('cfg-bh-limite-pos'), limNegBH = lerLimiteBH('cfg-bh-limite-neg');
+        const colunaLimiteExiste = configsBancoHorasGlobais.some(c => 'limite_positivo_horas' in c);
+        let enviouLimites = false;
+        if (usaBanco && (limPosBH !== null || limNegBH !== null || colunaLimiteExiste)) {
+            configObj.limite_positivo_horas = limPosBH; configObj.limite_negativo_horas = limNegBH; enviouLimites = true;
+        }
 
         try {
             const configExistente = configsBancoHorasGlobais.find(c => c.unidade === unidade);
-            let resp;
-            if (configExistente) {
-                resp = await supabaseClient.from('config_banco_horas').update(configObj).eq('id', configExistente.id);
-            } else {
-                resp = await supabaseClient.from('config_banco_horas').insert([usaBanco ? configObj : { ...configObj, dias_validade: 60, data_inicio_ciclo: null }]);
+            const gravarCfgBH = async function(obj) {
+                if (configExistente) return await supabaseClient.from('config_banco_horas').update(obj).eq('id', configExistente.id);
+                return await supabaseClient.from('config_banco_horas').insert([usaBanco ? obj : { ...obj, dias_validade: 60, data_inicio_ciclo: null }]);
+            };
+            let resp = await gravarCfgBH(configObj);
+            let avisoLimiteBH = '';
+            if (resp && resp.error && enviouLimites && /limite_(positivo|negativo)_horas|schema cache|column/i.test(String(resp.error.message || ''))) {
+                // Coluna dos limites ainda não existe no banco: salva o resto como sempre e avisa
+                const semLimites = { ...configObj }; delete semLimites.limite_positivo_horas; delete semLimites.limite_negativo_horas;
+                resp = await gravarCfgBH(semLimites);
+                avisoLimiteBH = ' Os limites NÃO foram salvos: falta rodar o SQL dos limites no Supabase.';
             }
             if (resp && resp.error) throw resp.error;
             
-            mostrarAlerta(usaBanco ? `Regras salvas! O ciclo começará a ser contado a partir de ${formatarDataBR(dataInicioCiclo)}.` : `Regras salvas! ${unidade} não utiliza Banco de Horas.`, "sucesso");
+            mostrarAlerta((usaBanco ? `Regras salvas! O ciclo começará a ser contado a partir de ${formatarDataBR(dataInicioCiclo)}.` : `Regras salvas! ${unidade} não utiliza Banco de Horas.`) + avisoLimiteBH, avisoLimiteBH ? "aviso" : "sucesso");
             document.getElementById('modal-config-bh').remove();
             try { if (typeof window.carregarExtratoBancoHorasAdmin === 'function') window.carregarExtratoBancoHorasAdmin(); } catch (_e) { /* tela do extrato não está aberta */ } // Recalcula tudo!
         } catch (err) {
@@ -102853,6 +102886,8 @@ window.carregarConfigBHUnidade = function() {
         document.getElementById('cfg-bh-usa-banco').value = config.usa_banco ? "true" : "false";
         document.getElementById('cfg-bh-dias-validade').value = config.dias_validade;
         document.getElementById('cfg-bh-data-inicio').value = config.data_inicio_ciclo || ''; // Preenche a data salva
+        document.getElementById('cfg-bh-limite-pos').value = (config.limite_positivo_horas === null || config.limite_positivo_horas === undefined) ? '' : config.limite_positivo_horas;
+        document.getElementById('cfg-bh-limite-neg').value = (config.limite_negativo_horas === null || config.limite_negativo_horas === undefined) ? '' : config.limite_negativo_horas;
         document.getElementById('box-cfg-bh-prazo').classList.toggle('hidden', !config.usa_banco);
         document.getElementById('cfg-bh-data-inicio').required = !!config.usa_banco;
         document.getElementById('cfg-bh-dias-validade').required = !!config.usa_banco;
@@ -102860,6 +102895,8 @@ window.carregarConfigBHUnidade = function() {
         document.getElementById('cfg-bh-usa-banco').value = "true";
         document.getElementById('cfg-bh-dias-validade').value = "60";
         document.getElementById('cfg-bh-data-inicio').value = ""; 
+        document.getElementById('cfg-bh-limite-pos').value = '';
+        document.getElementById('cfg-bh-limite-neg').value = '';
         document.getElementById('box-cfg-bh-prazo').classList.remove('hidden');
         document.getElementById('cfg-bh-data-inicio').required = true;
         document.getElementById('cfg-bh-dias-validade').required = true;
@@ -103284,6 +103321,8 @@ window.carregarExtratoBancoHorasAdmin = async function() {
                 status: c.status, status_aprovacao: c.status_aprovacao, // MÁGICA
                 creditoTotal: sumBaseCred, debitoTotal: totalMinutosDebito_exibido, saldo: saldoFinal,
                 vencidoPositivo, vencidoNegativo,
+                limPosMin: (configUnidade.limite_positivo_horas > 0) ? Math.round(configUnidade.limite_positivo_horas * 60) : 0,
+                limNegMin: (configUnidade.limite_negativo_horas > 0) ? Math.round(configUnidade.limite_negativo_horas * 60) : 0,
                 registrosAtivosZeragem, ultimoLoteFechado,
                 historicoCreditos: listCreditos.map(x => ({ sigla: x.sigla, horas: x.minutosOriginais/60, data: x.data, obs: x.obs, zerado: !!x.zerado })),
                 historicoDebitos: listDebitos.map(x => ({ data: x.data, minutos: x.minutosOriginais, motivo: x.motivo, obs: x.obs, zerado: !!x.zerado })),
@@ -103326,6 +103365,8 @@ window.filtrarExtratoBHAdminVisual = function() {
             matchStatus = true;
         } else if (filtroStatus === 'Vencidos') {
             matchStatus = (u.vencidoPositivo > 0 || u.vencidoNegativo > 0);
+        } else if (filtroStatus === 'LimiteBH') {
+            matchStatus = !!((u.limPosMin > 0 && u.saldo > u.limPosMin) || (u.limNegMin > 0 && u.saldo < -u.limNegMin));
         } else if (filtroStatus === 'Rescisao') {
             matchStatus = (u.status === 'Desligado' || u.status_aprovacao === 'Rescisão Pendente' || u.status_aprovacao === 'Aguardando Assinatura');
         }
@@ -103421,6 +103462,8 @@ window.filtrarExtratoBHAdminVisual = function() {
                     <span style="background: ${bgPilula}; padding: 6px 14px; border-radius: 20px; border: 1px solid ${corSaldo}50; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.2);">
                         ${minToHr(u.saldo)}
                     </span>
+                    ${(u.limPosMin > 0 && u.saldo > u.limPosMin) ? `<br><small style="display:inline-block; margin-top:6px; color:#ffc107; font-size:0.68rem; font-weight:bold;" title="Passou do limite positivo definido nas Regras do Banco de Horas desta unidade."><i class="fa-solid fa-triangle-exclamation"></i> Acima do limite (+${Math.round(u.limPosMin/60)}h)</small>` : ''}
+                    ${(u.limNegMin > 0 && u.saldo < -u.limNegMin) ? `<br><small style="display:inline-block; margin-top:6px; color:#ffc107; font-size:0.68rem; font-weight:bold;" title="Passou do limite negativo definido nas Regras do Banco de Horas desta unidade."><i class="fa-solid fa-triangle-exclamation"></i> Abaixo do limite (-${Math.round(u.limNegMin/60)}h)</small>` : ''}
                 </td>
 
                 <td style="padding: 15px; text-align: right; padding-right: 25px; vertical-align: middle;">${areaAcaoHtml}</td>
