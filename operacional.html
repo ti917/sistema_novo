@@ -877,13 +877,15 @@ function statusHoje(c,uid){
   const sg=String(d.sigla||'').toUpperCase();
   if(sg in NAO_TRAB){const folga=FOLGAS.includes(sg);return{k:folga?'folga':'aus',txt:NAO_TRAB[sg],cls:folga?'in':'warn',hor:'',cargo:d.cargo||''}}
   return{k:'trab',txt:'Trabalha hoje',cls:'ok',hor:d.horario||'',cargo:d.cargo||'',sigla:sg,plantao:!!d.ocoPlantao}}
-const CT={carregado:false,carregando:false,erro:'',lista:[]};
+const CT={carregado:false,carregando:false,erro:'',lista:[],pastas:{}};
+const nrm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/[^A-Z0-9]+/g,' ').trim();
 async function carregarContratos(){
   CT.carregando=true;CT.erro='';render();
   try{
     let tudo=[],de=0;
-    while(true){const {data,error}=await sb.from('contratos_arquivos').select('id,nome_arquivo_original,tipo_documento,unidade_oficial_id,unidade_nome,vigencia_inicio,vigencia_fim,criado_em').order('criado_em',{ascending:false}).range(de,de+999);if(error)throw error;tudo=tudo.concat(data||[]);if(!data||data.length<1000)break;de+=1000}
-    CT.lista=tudo;CT.carregado=true;
+    while(true){const {data,error}=await sb.from('contratos_arquivos').select('id,pasta_id,nome_arquivo_original,tipo_documento,unidade_oficial_id,unidade_nome,vigencia_inicio,vigencia_fim,criado_em').order('criado_em',{ascending:false}).range(de,de+999);if(error)throw error;tudo=tudo.concat(data||[]);if(!data||data.length<1000)break;de+=1000}
+    CT.lista=tudo;CT.pastas={};try{let pd=0;while(true){const {data:ps,error:ep}=await sb.from('contratos_pastas').select('id,nome,pasta_pai_id').range(pd,pd+999);if(ep)throw ep;(ps||[]).forEach(x=>CT.pastas[x.id]=x);if(!ps||ps.length<1000)break;pd+=1000}}catch(e){}
+    CT.carregado=true;
   }catch(e){CT.erro=msgErro(e)}
   CT.carregando=false;render();
 }
@@ -903,7 +905,19 @@ function viewContratoAtual(){
   if(!CT.carregado||!EQ.carregado)return '';
   const norm=x=>String(x||'').trim().toUpperCase();
   const us=S.unidades.filter(u=>!unit||u.id===unit);
-  const dosU=u=>CT.lista.filter(a=>(a.unidade_nome&&(norm(a.unidade_nome)===norm(u.id)||norm(a.unidade_nome)===norm(u.nome))));
+  const cand=u=>{const n=nrm(u.nome),i=nrm(u.id),cod=nrm(String(u.nome||'').split(' - ')[0]);return[...new Set([n,i,cod].filter(Boolean))]};
+  const CAND=S.unidades.map(u=>({u,c:cand(u)}));
+  const casa=nome=>{const x=nrm(nome);if(!x)return null;
+    let r=CAND.find(o=>o.c.includes(x));if(r)return r.u;
+    if(x.length>=5){r=CAND.find(o=>o.c.some(k=>k.length>=5&&(k.includes(x)||x.includes(k))));if(r)return r.u}
+    return null};
+  const dono={};
+  CT.lista.forEach(a=>{
+    const nomes=[a.unidade_nome];let pid=a.pasta_id,g=0;
+    while(pid&&CT.pastas[pid]&&g++<12){nomes.push(CT.pastas[pid].nome);pid=CT.pastas[pid].pasta_pai_id}
+    for(const nm of nomes){const u=casa(nm);if(u){dono[a.id]=u.id;break}}
+  });
+  const dosU=u=>CT.lista.filter(a=>dono[a.id]===u.id);
   const usados=new Set();
   let nUn=0,nVenc=0,nVence=0,falta=0,totC=0,totA=0;
   const blocos=us.map(u=>{
@@ -918,7 +932,7 @@ function viewContratoAtual(){
     return `<div class="card"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;margin-bottom:8px"><div><h3 style="margin:0">${esc(u.nome)}</h3><div class="muted small">${esc(u.cliente||'')}</div></div><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${LT&&LT.total?`<span class="chip">Contrato: ${LT.total} colaborador(es)</span>`:'<span class="chip in">Lotação do contrato não informada</span>'}<span class="chip">Atual: ${col.length}</span>${lotChip(LT,col.length)}</div></div>${arqs}<div style="margin-top:10px">${lotTabela(LT,col)}</div></div>`;
   }).join('');
   const orf=CT.lista.filter(a=>!usados.has(a.id)&&!unit);
-  const orfHtml=orf.length?`<div class="card"><h3 style="margin:0 0 6px">Contratos sem unidade vinculada</h3><div class="muted small" style="margin-bottom:6px">Anexados no Financeiro, mas ainda sem unidade do RH. A vinculação é feita lá.</div>${orf.map(a=>{const v=vigCt(a);return `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)"><i class="fa-regular fa-file" style="color:var(--mut)"></i><b style="font-size:13px">${esc(a.nome_arquivo_original||'(sem nome)')}</b>${a.unidade_nome?`<span class="chip warn">${esc(a.unidade_nome)}</span>`:''}<span class="chip ${v.cls}">${esc(v.txt)}</span></div>`}).join('')}</div>`:'';
+  const orfHtml=orf.length?`<div class="card"><h3 style="margin:0 0 6px">Contratos sem unidade vinculada</h3><div class="muted small" style="margin-bottom:6px">Não consegui ligar estes contratos a uma unidade pelo nome da pasta ou da unidade informada no Financeiro. Se o nome da pasta for diferente do nome da unidade, ajuste lá.</div>${orf.map(a=>{const v=vigCt(a);return `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)"><i class="fa-regular fa-file" style="color:var(--mut)"></i><b style="font-size:13px">${esc(a.nome_arquivo_original||'(sem nome)')}</b>${a.unidade_nome?`<span class="chip warn">${esc(a.unidade_nome)}</span>`:''}<span class="chip ${v.cls}">${esc(v.txt)}</span></div>`}).join('')}</div>`:'';
   return `<div class="kpis">${kpi('Unidades com contrato',nUn)}${kpi('Funcionários em contrato',totC)}${kpi('Funcionários atuais',totA)}${kpi('Falta para suprir o contrato',falta,falta>0)}${kpi('Contratos vencendo/vencidos',nVence+nVenc,nVence+nVenc>0)}</div>
   <div class="card"><div class="bar"><span class="muted small" style="flex:1">Só consulta. Os contratos e a lotação prevista são cadastrados no Financeiro e no RH; aqui aparece o contrato lado a lado com quem está trabalhando hoje.</span><button class="btn" data-eqm="postos" data-ctrec="1"><i class="fa-solid fa-rotate"></i> Atualizar</button></div></div>${blocos||'<div class="card"><div class="empty"><div class="ei"><i class="fa-solid fa-file-contract"></i></div><p>Nenhum contrato vinculado a unidades ainda.</p></div></div>'}${orfHtml}`}
 function viewColab(){
