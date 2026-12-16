@@ -100158,7 +100158,7 @@ window.pontoExcedentesPendentes = async function(idsColabs) {
                 if (ent1 && sai2) trab = Math.max(0, minutosEntre(ent1, sai2) - minutosEntre(sai1, ent2));
                 else if (ent1 && sai1 && !ent2 && !sai2) trab = minutosEntre(ent1, sai1);
                 trab += window.pontoMinutosExtras(p);
-                trab = Math.max(0, trab + window.pontoCorrecaoTolerancia(window.pontoToleranciaDaUnidade(colab.unidade), horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
+                trab = Math.max(0, trab + window.pontoCorrecaoTolerancia(window.pontoToleranciaNoDia(colab.unidade, dataIso), horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
                 const excesso = Math.round(trab - targetMin);
                 if (excesso < 1) return;
 
@@ -101648,14 +101648,22 @@ window.registrarFechamentoBH = async function(loteId, candidatos, periodoIni, pe
         return { id: u.id, nome: u.nome, unidade: u.unidade, rescisao, credito: u.creditoTotal || 0, debito: u.debitoTotal || 0, saldo: u.saldo || 0, itens };
     });
     const empresa = (typeof empresaSelecionadaFiltro !== 'undefined' && empresaSelecionadaFiltro !== 'Todas') ? empresaSelecionadaFiltro : 'Todas';
-    const { data, error } = await supabaseClient.from('banco_horas_fechamentos').insert([{
+    const linhaFech = {
         id: loteId, empresa, periodo_ini: periodoIni, periodo_fim: periodoFim,
         unidades: [...new Set(snapshot.map(s => s.unidade))].sort(),
         total_colaboradores: snapshot.length,
         total_credito_min: Math.round(snapshot.reduce((a, s) => a + s.credito, 0)),
         total_debito_min: Math.round(snapshot.reduce((a, s) => a + s.debito, 0)),
         status: 'Concluído', criado_por: usuarioAtual ? usuarioAtual.nome : null, snapshot
-    }]).select('numero');
+    };
+    // Guarda a regra de tolerância do momento do fechamento: depois de fechado, o período não muda mais se a regra for alterada.
+    try { window.pontoTolCache.em = 0; await window.pontoCarregarTolerancias(); } catch (e0) {}
+    const regraAtual = { gravado_em: new Date().toISOString(), linhas: (window.pontoTolCache && window.pontoTolCache.linhas) || [] };
+    let { data, error } = await supabaseClient.from('banco_horas_fechamentos').insert([Object.assign({}, linhaFech, { tolerancia_cfg: regraAtual })]).select('numero');
+    if (error && /tolerancia_cfg|column|schema cache/i.test(String(error.message || ''))) {
+        // coluna ainda não criada no banco: fecha do jeito antigo (sem guardar a regra)
+        ({ data, error } = await supabaseClient.from('banco_horas_fechamentos').insert([linhaFech]).select('numero'));
+    }
     window._cacheFechTravaBH = null;
     if (error) throw error;
     return data && data[0] ? data[0].numero : null;
@@ -128724,11 +128732,18 @@ window.pontoCarregarTolerancias = async function() {
     try {
         if (Date.now() - window.pontoTolCache.em < 60000) return;
         const r = await supabaseClient.from('config_tolerancia_ponto').select('*');
-        window.pontoTolCache = { em: Date.now(), linhas: (r && r.data) || [] };
+        // Fechamentos que guardaram a regra de tolerância da época (coluna tolerancia_cfg; sql_extra/banco_horas_fechamentos_tolerancia.sql).
+        // Sem a coluna ou sem fechamentos com regra guardada: lista vazia e vale a regra atual.
+        let fechs = [];
+        try {
+            const rf = await supabaseClient.from('banco_horas_fechamentos').select('periodo_ini, periodo_fim, unidades, tolerancia_cfg').neq('status', 'Cancelado').not('tolerancia_cfg', 'is', null);
+            if (!rf.error) fechs = rf.data || [];
+        } catch (e2) { /* sem a coluna ainda */ }
+        window.pontoTolCache = { em: Date.now(), linhas: (r && r.data) || [], fechs: fechs };
     } catch (e) { console.warn('Tolerância do ponto indisponível:', e); }
 };
-window.pontoToleranciaDaUnidade = function(unidade) {
-    const linhas = window.pontoTolCache.linhas || [];
+window.pontoToleranciaDaUnidade = function(unidade, linhasOpt) {
+    const linhas = linhasOpt || window.pontoTolCache.linhas || [];
     const norm = function(t) { return String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toUpperCase(); };
     const un = norm(unidade), primeira = norm(String(unidade || '').split(',')[0]);
     const achou = linhas.find(function(l) { return norm(l.unidade) === un; })
@@ -128736,6 +128751,21 @@ window.pontoToleranciaDaUnidade = function(unidade) {
         || linhas.find(function(l) { return norm(l.unidade) === 'TODAS'; });
     if (!achou || !(achou.tolerancia_minutos > 0)) return null;
     return { min: achou.tolerancia_minutos, tipo: achou.tipo_tolerancia || 'por_registro', aplicarIntervalo: achou.aplicar_intervalo !== false };
+};
+// Tolerância que vale NAQUELE DIA: se o dia está dentro de um período já FECHADO (Fechamento do Banco de Horas) que guardou a
+// regra da época, usa a regra guardada — o fechamento não muda mais, mesmo que a configuração seja alterada depois.
+// Dia fora de fechamento (ou fechamento antigo sem regra guardada) usa a regra atual.
+window.pontoToleranciaNoDia = function(unidade, dataIso) {
+    try {
+        const fs = (window.pontoTolCache && window.pontoTolCache.fechs) || [];
+        const d = String(dataIso || '').slice(0, 10);
+        if (fs.length && d) {
+            const un = String(unidade || '').trim(), primeira = un.split(',')[0].trim();
+            const f = fs.find(function(x) { return x.periodo_ini <= d && d <= x.periodo_fim && (x.tolerancia_cfg && Array.isArray(x.tolerancia_cfg.linhas)) && ((x.unidades || []).includes(un) || (x.unidades || []).includes(primeira)); });
+            if (f) return window.pontoToleranciaDaUnidade(unidade, f.tolerancia_cfg.linhas);
+        }
+    } catch (e) { /* cai na regra atual */ }
+    return window.pontoToleranciaDaUnidade(unidade);
 };
 window.pontoCorrecaoTolerancia = function(cfg, horarioTxt, refeicao, ent1, sai1, ent2, sai2) {
     try {
@@ -128918,7 +128948,8 @@ window.calcularSaldoPontoMes = async function(colabId, ano, mes, unidadeOpt) {
                 if (ent1 && sai2) trab = Math.max(0, minEntre(ent1, sai2) - minEntre(sai1, ent2));
                 else if (ent1 && sai1 && !ent2 && !sai2) trab = minEntre(ent1, sai1);
                 if (p) trab += window.pontoMinutosExtras(p);
-                if (p && tolCfg && !folga) trab = Math.max(0, trab + window.pontoCorrecaoTolerancia(tolCfg, horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
+                const tolDia = window.pontoToleranciaNoDia(unidade, ds);
+                if (p && tolDia && !folga) trab = Math.max(0, trab + window.pontoCorrecaoTolerancia(tolDia, horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
                 const aus = auss.find(function(a) { return ds >= a.data_inicio && ds <= (a.data_fim || a.data_inicio); });
                 let justificado = !!aus && String(aus.sigla || '').toUpperCase() !== 'FA';
                 // abonos lançados no dia
@@ -131055,7 +131086,7 @@ window.gerarRelatorioAdmin = async function() {
                     if (ent1 && sai2) { minTrabalhados = Math.max(0, minutosEntre(ent1, sai2) - minIntervalo); }
                     else if (ent1 && sai1 && !ent2 && !sai2) { minTrabalhados = minutosEntre(ent1, sai1); }
                     if (p) minTrabalhados += window.pontoMinutosExtras(p);
-                    if (p && !ehFolgaEscala) minTrabalhados = Math.max(0, minTrabalhados + window.pontoCorrecaoTolerancia(window.pontoToleranciaDaUnidade(colab.unidade), horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
+                    if (p && !ehFolgaEscala) minTrabalhados = Math.max(0, minTrabalhados + window.pontoCorrecaoTolerancia(window.pontoToleranciaNoDia(colab.unidade, dataIso), horarioDiaTxt, jor.refeicao, ent1, sai1, ent2, sai2));
 
                     const minNoturno = somaMinutosNoturnos(ent1, sai1) + somaMinutosNoturnos(ent2, sai2);
 
