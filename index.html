@@ -95641,37 +95641,20 @@ window.salvarFeedbackEGerarTermo = async function(idAval, nome, unidade, empresa
         const hojeIso = new Date().toISOString().split('T')[0];
         const { data: pAtual } = await supabaseClient.from('perfis').select('dados_admissao').eq('id', aval.colaborador_id).single();
         
-        let telefoneColab = null;
-
         if (pAtual) {
             let admAtual = pAtual.dados_admissao || {};
-            telefoneColab = admAtual.telefone; // Pescamos o telefone aqui!
             admAtual.ultima_aval_desempenho = hojeIso;
             await supabaseClient.from('perfis').update({ dados_admissao: admAtual }).eq('id', aval.colaborador_id);
         }
 
-        // 👇 MÁGICA DA CLARA: DISPARO AUTOMÁTICO DO FEEDBACK FINAL 👇
-        if (telefoneColab) {
-            const primeiroNome = nome.split(' ')[0];
-            
-            // Enviamos APENAS o ID, pois o "?id=" já ficou fixo na URL Base lá na Meta
-            const idParaOBoatao = idAval; 
-
-            // Dispara via GraphAPI
-            await enviarMensagemGraphAPI(
-                telefoneColab, 
-                'envio_feedback_concluido', // O nome do template que você aprovou na Meta
-                [primeiroNome],             // As variáveis de texto (Olá {{1}})
-                null,                       // Sem documento de cabeçalho
-                idParaOBoatao               // O ID que preenche o link do botão
-            );
-        }
-        // 👆 FIM DA MÁGICA DA CLARA 👆
+        // O aviso no WhatsApp do colaborador (template envio_feedback_concluido) NÃO sai mais aqui.
+        // Regra pedida (17/12/2026): só depois que o RH/Admin APROVAR a avaliação na Central de Solicitações
+        // (ver window.aprovarDesempenhoEAvisar).
 
         if (classificacao === 'INSATISFATÓRIO') {
             mostrarAlerta("Avaliação registrada! Como o resultado foi INSATISFATÓRIO, o processo foi travado e um alerta foi enviado à Diretoria.", "aviso");
         } else {
-            mostrarAlerta("Avaliação Finalizada! Os dados foram enviados para o RH e o colaborador foi notificado no WhatsApp.", "sucesso");
+            mostrarAlerta("Avaliação Finalizada! Os dados foram enviados para o RH. O colaborador será avisado no WhatsApp depois que o RH aprovar.", "sucesso");
         }
 
         document.getElementById('modal-feedback-des').remove();
@@ -96022,18 +96005,39 @@ window.salvarAssinaturaDigitalDesempenho = async function(idAval, nome, unidade,
 // ==========================================
 // APROVAÇÃO PELA CENTRAL DE SOLICITAÇÕES
 // ==========================================
+// Aprova a avaliação e, SÓ NA PRIMEIRA APROVAÇÃO, avisa o colaborador no WhatsApp (template envio_feedback_concluido,
+// o botão abre meu-feedback com o id). O .neq garante que aprovar de novo não manda a mensagem duas vezes.
+// Retorna: true = avisou | false = aprovou mas não conseguiu avisar | null = já estava aprovada (nada enviado)
+window.aprovarDesempenhoEAvisar = async function(idAval) {
+    const { data: mudou, error } = await supabaseClient.from('avaliacoes_desempenho')
+        .update({ status: 'Aprovado' }).eq('id', idAval).neq('status', 'Aprovado').select('id, colaborador_id, nome_colaborador');
+    if (error) throw error;
+    if (!mudou || !mudou.length) return null;
+    try {
+        const av = mudou[0];
+        const { data: perfil } = await supabaseClient.from('perfis').select('nome, dados_admissao').eq('id', av.colaborador_id).maybeSingle();
+        let adm = (perfil && perfil.dados_admissao) || {};
+        if (typeof adm === 'string') { try { adm = JSON.parse(adm); } catch (e) { adm = {}; } }
+        const tel = adm.telefone;
+        if (!tel) return false;
+        const primeiroNome = String(av.nome_colaborador || (perfil && perfil.nome) || '').trim().split(' ')[0] || 'colaborador';
+        return !!(await enviarMensagemGraphAPI(tel, 'envio_feedback_concluido', [primeiroNome], null, idAval));
+    } catch (e) { console.warn('Aviso do feedback ao colaborador falhou:', e); return false; }
+};
+window._txtAvisoFeedback = function(r) { return r === true ? ' O colaborador foi avisado no WhatsApp.' : (r === false ? ' Não consegui avisar o colaborador no WhatsApp (sem telefone ou número sem WhatsApp).' : ''); };
+
 // A função de Aprovar do Admin que está na Central
 window.aprovarAvaliacaoDesempenho = async function(idAvaliacao, idColab, nomeColab) {
     const confirmado = await mostrarConfirmacao("Deseja aprovar e homologar esta Avaliação de Desempenho no Arquivo Digital?", "Aprovar Avaliação");
     if (!confirmado) return;
 
     try {
-        await supabaseClient.from('avaliacoes_desempenho').update({ status: 'Aprovado' }).eq('id', idAvaliacao);
+        const avisou = await window.aprovarDesempenhoEAvisar(idAvaliacao);
 
         // Limpa Notificação da Central e encerra o ciclo
         await supabaseClient.from('notificacoes').update({ lida: true, lida_por: usuarioAtual.nome }).eq('referencia_id', idAvaliacao).eq('tipo', 'Avaliacao_Desempenho_Admin');
 
-        mostrarAlerta("Avaliação aprovada e arquivada com sucesso!", "sucesso");
+        mostrarAlerta("Avaliação aprovada e arquivada com sucesso!" + window._txtAvisoFeedback(avisou), avisou === false ? "aviso" : "sucesso");
         listarSolicitacoes();
         atualizarContador();
     } catch(e) {
@@ -96185,7 +96189,7 @@ window.aprovarDesempenhoPeloModal = async function(idAvaliacao, idColab, nomeCol
     }
     
     try {
-        await supabaseClient.from('avaliacoes_desempenho').update({ status: 'Aprovado' }).eq('id', idAvaliacao);
+        const avisou = await window.aprovarDesempenhoEAvisar(idAvaliacao);
 
         // Marca a pendência do Admin como lida e mata o processo aqui mesmo!
         await supabaseClient.from('notificacoes').update({ lida: true, lida_por: usuarioAtual.nome }).eq('referencia_id', idAvaliacao).eq('tipo', 'Avaliacao_Desempenho_Admin');
@@ -96193,7 +96197,7 @@ window.aprovarDesempenhoPeloModal = async function(idAvaliacao, idColab, nomeCol
         const modal = document.getElementById('modal-ficha-desempenho');
         if (modal) modal.remove();
 
-        mostrarAlerta("Avaliação homologada com sucesso e arquivada!", "sucesso");
+        mostrarAlerta("Avaliação homologada com sucesso e arquivada!" + window._txtAvisoFeedback(avisou), avisou === false ? "aviso" : "sucesso");
         listarSolicitacoes();
         atualizarContador();
     } catch(e) {
@@ -97137,7 +97141,7 @@ window._agFeedback = async function(id) {
         try {
             const { data: cur } = await supabaseClient.from('avaliacoes_desempenho').select('status, colaborador_id, nome_colaborador, unidade').eq('id', a.id).maybeSingle();
             if (cur && cur.status === 'Pendente') {
-                await supabaseClient.from('avaliacoes_desempenho').update({ status: 'Aprovado' }).eq('id', a.id);
+                await window.aprovarDesempenhoEAvisar(a.id);   // avaliação de gestor não passa pelo RH: já fecha aprovada e avisa o colaborador
                 await supabaseClient.from('notificacoes').update({ lida: true, lida_por: usuarioAtual.nome }).eq('referencia_id', a.id).eq('tipo', 'Avaliacao_Desempenho_Admin');
                 await supabaseClient.from('notificacoes').insert([{ colaborador_id: cur.colaborador_id, nome: cur.nome_colaborador, unidade: cur.unidade, lida: false, tipo: 'Avaliacao_Gestor_Concluida', referencia_id: a.id }]);
             }
