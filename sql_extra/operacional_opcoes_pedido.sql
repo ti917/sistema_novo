@@ -63,6 +63,11 @@ begin
     v_obs := v_obs || 'Urgência: ' || coalesce(nullif(r.dados->>'urgencia', ''), 'Média') || '. ';
     if coalesce(r.dados->>'prazo', '') <> '' then v_obs := v_obs || 'Prazo: ' || (r.dados->>'prazo') || '. '; end if;
     v_obs := v_obs || 'Origem: Operacional. ';
+    if coalesce(r.dados->>'aprovadoPor', '') <> '' then
+        v_obs := v_obs || 'Aprovado por: ' || (r.dados->>'aprovadoPor')
+              || case when coalesce(r.dados->>'aprovadoEm', '') <> ''
+                      then ' em ' || regexp_replace(r.dados->>'aprovadoEm', '^(\d{4})-(\d{2})-(\d{2}).*$', '\3/\2/\1') else '' end || '. ';
+    end if;
     if coalesce(r.dados->>'cotacaoId', '') <> '' then
         v_obs := v_obs || 'Já cotado no Operacional (fornecedores e preços escolhidos vieram preenchidos). ';
     end if;
