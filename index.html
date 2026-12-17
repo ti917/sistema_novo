@@ -27484,6 +27484,7 @@ window.renderizarPaginacaoAdmissoes = function() {
                     <div style="font-size: 0.75rem; color: var(--cor-texto-secundario); line-height: 1.6;">
                         <span><i class="fa-solid fa-paper-plane" style="color: #a6b0cf;"></i> Solicitado em: <b>${dataEnvio}</b></span><br>
                         ${adm.aprovado_por ? `<span style="color: var(--cor-sucesso);"><i class="fa-solid fa-user-check"></i> Aprovado por: <b>${adm.aprovado_por}</b></span>` : ''}
+                        ${(a.status === 'Cancelado(a)' && ((adm.cancelamento_contratacao && adm.cancelamento_contratacao.motivo) || adm.motivo_reprovacao)) ? (function() { var cc = adm.cancelamento_contratacao || null; var mt = String((cc && cc.motivo) || adm.motivo_reprovacao || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); var quem = cc && cc.por ? ' (por ' + String(cc.por).replace(/&/g, '&amp;').replace(/</g, '&lt;') + (cc.em ? ' em ' + new Date(cc.em).toLocaleDateString('pt-BR') : '') + ')' : ''; return '<br><span style="color: var(--cor-perigo);"><i class="fa-solid fa-ban"></i> Motivo do cancelamento: <b>' + mt + '</b>' + quem + '</span>'; })() : ''}
                     </div>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; align-items: center;">
                         ${window.htmlMenuAcoesUsuario(`
@@ -27508,18 +27509,60 @@ window.renderizarPaginacaoAdmissoes = function() {
     });
 };
 
+        // Pede o motivo do cancelamento da contratação (obrigatório). Devolve o texto ou null se desistiu.
+        window.pedirMotivoCancelamentoContratacao = function(nomeColab) {
+            return new Promise((resolve) => {
+                const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                document.getElementById('modal-motivo-cancel-contr')?.remove();
+                document.body.insertAdjacentHTML('beforeend', `
+                <div id="modal-motivo-cancel-contr" style="position: fixed; inset: 0; background: rgba(0,25,51,0.95); z-index: 999999; display: flex; justify-content: center; align-items: center; padding: 20px;">
+                    <div class="glass-card" style="width: 100%; max-width: 460px; border: 1px solid var(--cor-perigo);">
+                        <h3 style="color: var(--cor-perigo); margin-bottom: 12px;"><i class="fa-solid fa-ban"></i> Cancelar contratação</h3>
+                        <p style="color: var(--cor-texto-secundario); font-size: 0.92rem; margin-bottom: 12px;">Qual o motivo do cancelamento da contratação de <b>${esc(nomeColab)}</b>? Fica registrado para o gestor e os administradores consultarem depois.</p>
+                        <textarea id="input-motivo-cancel-contr" maxlength="500" placeholder="Ex: Candidato desistiu da vaga antes do início / vaga cancelada pela unidade / documentação não entregue..." style="width: 100%; min-height: 100px; padding: 12px; border-radius: 8px; border: 1px solid var(--cor-borda); background: rgba(0,0,0,0.2); color: var(--cor-texto-principal); margin-bottom: 15px; resize: vertical; font-family: inherit;"></textarea>
+                        <div style="display: flex; gap: 10px;">
+                            <button class="btn-secondary" id="btn-voltar-cancel-contr" style="flex: 1; height: 45px;">Voltar</button>
+                            <button class="btn-danger" id="btn-ok-cancel-contr" style="flex: 1; height: 45px; font-weight: bold;"><i class="fa-solid fa-ban"></i> Cancelar contratação</button>
+                        </div>
+                    </div>
+                </div>`);
+                const modal = document.getElementById('modal-motivo-cancel-contr');
+                const input = document.getElementById('input-motivo-cancel-contr');
+                setTimeout(() => input.focus(), 100);
+                const fechar = (v) => { modal.remove(); resolve(v); };
+                document.getElementById('btn-voltar-cancel-contr').onclick = () => fechar(null);
+                document.getElementById('btn-ok-cancel-contr').onclick = () => {
+                    const v = input.value.trim();
+                    if (v.length < 5) { mostrarAlerta('Escreva o motivo do cancelamento (pelo menos algumas palavras).', 'aviso'); input.focus(); return; }
+                    fechar(v);
+                };
+            });
+        }
+
         async function cancelarContratacao(idColab) {
-            const confirmado = await mostrarConfirmacao("Atenção! Tem certeza que deseja cancelar esta contratação? O status mudará para 'Cancelado(a)'.", "Cancelar Contratação");
-            if(!confirmado) return;
+            const colabCanc = (typeof todasAdmissoesAprovadas !== 'undefined' && todasAdmissoesAprovadas.find(c => String(c.id) === String(idColab))) || null;
+            const motivo = await window.pedirMotivoCancelamentoContratacao(colabCanc ? colabCanc.nome : 'este colaborador');
+            if (!motivo) return;
 
-            const { error } = await supabaseClient.from('perfis').update({ status: 'Cancelado(a)' }).eq('id', idColab);
+            try {
+                // Guarda o motivo junto da ficha (dados_admissao), sem apagar nada que já existe
+                const { data: perfilAtual, error: errLer } = await supabaseClient.from('perfis').select('dados_admissao').eq('id', idColab).single();
+                if (errLer) throw errLer;
+                let adm = perfilAtual && perfilAtual.dados_admissao || {};
+                if (typeof adm === 'string') { try { adm = JSON.parse(adm); } catch (e) { adm = {}; } }
+                const hist = Array.isArray(adm.cancelamentos_contratacao) ? adm.cancelamentos_contratacao : [];
+                const registro = { motivo: motivo, por: usuarioAtual.nome, por_id: usuarioAtual.id, em: new Date().toISOString() };
+                adm.cancelamento_contratacao = registro;
+                adm.cancelamentos_contratacao = hist.concat([registro]);
 
-            if(error) {
-                await mostrarAlerta("Erro ao cancelar contratação: " + error.message, "erro");
-            } else {
-                await mostrarAlerta("Contratação cancelada com sucesso!", "sucesso");
-                carregarAdmissoesParaAdmin(); 
-                if(usuarioAtual.perfil === 'Admin') listarUsuarios(); 
+                const { error } = await supabaseClient.from('perfis').update({ status: 'Cancelado(a)', dados_admissao: adm }).eq('id', idColab);
+                if (error) throw error;
+
+                await mostrarAlerta("Contratação cancelada com sucesso! O motivo ficou registrado.", "sucesso");
+                carregarAdmissoesParaAdmin();
+                if(usuarioAtual.perfil === 'Admin') listarUsuarios();
+            } catch (e) {
+                await mostrarAlerta("Erro ao cancelar contratação: " + (e.message || e), "erro");
             }
         }
 
@@ -39544,7 +39587,7 @@ window.listarUsuarios = async function(silencioso = false) {
     // PostgREST) — o resultado já chega achatado como `u.cargo` / `u.ultimo_dia_rescisao`,
     // sem precisar trazer o JSON inteiro pela rede nem pro Postgres montar ele.
     let query = supabaseClient.from('perfis')
-        .select('id, nome, perfil, status, status_aprovacao, empresa, unidade, permissoes, cargo:dados_admissao->>cargo, ferista:dados_admissao->>is_ferista, ultimo_dia_rescisao:dados_rescisao->>ultimo_dia')
+        .select('id, nome, perfil, status, status_aprovacao, empresa, unidade, permissoes, cargo:dados_admissao->>cargo, ferista:dados_admissao->>is_ferista, ultimo_dia_rescisao:dados_rescisao->>ultimo_dia, cancel_motivo:dados_admissao->cancelamento_contratacao->>motivo, cancel_por:dados_admissao->cancelamento_contratacao->>por')
         .in('perfil', ['Colaborador', 'Admin', 'Gestor'])
         .order('nome');
         
@@ -39777,6 +39820,12 @@ window.filtrarUsuariosCadastrados = function() {
             statusBadge = 'badge desligado';
         }
         
+        // Contratação cancelada: mostra o motivo registrado (quem cancelou) embaixo do status
+        if (statusTexto === 'Cancelado(a)' && u.cancel_motivo) {
+            const _escC = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            dataDesligamentoHtml = `<span style="display: block; font-size: 0.75rem; color: var(--cor-texto-secundario); margin-top: 5px; max-width: 220px; line-height: 1.35;" title="${_escC(u.cancel_motivo)}"><i class="fa-solid fa-ban" style="color:#94a3b8"></i> Motivo: ${_escC(u.cancel_motivo)}${u.cancel_por ? ' <i>(' + _escC(u.cancel_por) + ')</i>' : ''}</span>`;
+        }
+
         // Status da Aprovação do RH
         let aprovacaoBadge = '';
         if(u.status_aprovacao === 'Pendente') { aprovacaoBadge = '<span class="badge pendente">Pendente</span>'; } 
