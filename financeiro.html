@@ -24670,7 +24670,7 @@ window.precarregarListasFinanceiro = async function () {
   }
   // 'cotacao' = aprovado e ainda em cotação (etapa em_cotacao/aguardando_ok); senão vale o status de sempre
   function chaveEtapa(p){ return (p.status === 'aprovado' && (p.etapa === 'em_cotacao' || p.etapa === 'aguardando_ok')) ? 'cotacao' : p.status; }
-  function stDe(p){ if (p.status === 'comprado' && p.recebimento_status === 'completo') return ['Recebido na unidade', '#20c997']; if (p.status === 'comprado' && p.recebimento_status === 'parcial') return ['Recebimento parcial', '#f39c12']; if (p.status === 'aprovado' && p.etapa === 'em_cotacao') return ST.cotacao; if (p.status === 'aprovado' && p.etapa === 'aguardando_ok') return ST.aguardando; return ST[p.status] || ST.enviado; }
+  function stDe(p){ if (p.exige_aprovacao === 'uniforme' && p.status === 'aprovado'){ if (p.aprovacao_status === 'aguardando') return ['Uniforme: aguardando aprovação', '#f1c40f']; if (p.aprovacao_status === 'aprovado') return ['Uniforme aprovado: comprar', '#2ecc71']; } if (p.status === 'comprado' && p.recebimento_status === 'completo') return ['Recebido na unidade', '#20c997']; if (p.status === 'comprado' && p.recebimento_status === 'parcial') return ['Recebimento parcial', '#f39c12']; if (p.status === 'aprovado' && p.etapa === 'em_cotacao') return ST.cotacao; if (p.status === 'aprovado' && p.etapa === 'aguardando_ok') return ST.aguardando; return ST[p.status] || ST.enviado; }
   function resumoItens(itens){
     if (!itens.length) return '-';
     var mostra = itens.slice(0, 2).map(function(i){ return esc(i.produto_nome)+(i.variacao ? ' ('+esc(i.variacao)+')' : '')+' <span style="color:var(--cor-texto-secundario);">× '+Number(i.quantidade)+'</span>'; }).join('<br>');
@@ -25778,6 +25778,9 @@ window.precarregarListasFinanceiro = async function () {
       var venc = [], vencSemTabela = false;
       try { var rvv = await sb().from('cotacao_vencedores').select('*').eq('cotacao_id', id); if (rvv.error) vencSemTabela = true; else venc = rvv.data || []; } catch(eV){ vencSemTabela = true; }
       CQ.cur = { cot: rc.data, itens: ri.data || [], convites: rv.data || [], ci: ci, resp: rs, venc: venc, vencSemTabela: vencSemTabela };
+      // pedido de uniforme: a compra só sai depois que quem aprova decidir (com o valor já fechado)
+      CQ.cur.ped = null;
+      if (rc.data.pedido_compra_id){ try { var rpd = await sb().from('compras_pedidos').select('id, status, exige_aprovacao, aprovacao_status, aprovacao_valor, aprovacao_por, aprovacao_em, aprovacao_motivo').eq('id', rc.data.pedido_compra_id).maybeSingle(); if (!rpd.error && rpd.data && rpd.data.exige_aprovacao === 'uniforme') CQ.cur.ped = rpd.data; } catch(eU){} }
       CQ.escolha = {}; venc.forEach(function(x){ CQ.escolha[x.item_id] = x.convite_id; }); CQ.escolhaManual = venc.some(function(x){ return x.automatico === false; });
       // quando todos os fornecedores responderam, o pedido do gestor passa para "aguardando o OK" (silencioso)
       try { var cv = CQ.cur.convites; if (rc.data.pedido_compra_id && cv.length && cv.every(function(x){ return x.status === 'respondida'; }) && rc.data.status !== 'encerrada') await sb().from('compras_pedidos').update({ etapa: 'aguardando_ok' }).eq('id', rc.data.pedido_compra_id).eq('etapa', 'em_cotacao'); } catch(eE){}
@@ -25944,10 +25947,59 @@ window.precarregarListasFinanceiro = async function () {
     var jaFeito = forn.length && forn.every(function(t){ return t.v.pedido_enviado_em; });
     h2 += '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
       + '<button class="btn-export" onclick="CQ_voltarAuto()"><i class="fa-solid fa-wand-magic-sparkles"></i> Voltar ao menor preço automático</button>'
-      + (algum ? '<button class="btn-export" style="background:linear-gradient(135deg,#27ae60,#1e8449);color:#fff;font-weight:800;border:none;padding:11px 22px;border-radius:12px;" onclick="CQ_darOk()"><i class="fa-brands fa-whatsapp"></i> '+(jaFeito ? 'Refazer OK e reenviar pedidos' : 'Dar OK e enviar pedidos pela Clara')+'</button>' : '')
+      + (algum ? CQ_botaoOk(jaFeito) : '')
       + (semForn ? '<span style="font-size:.8rem;color:#e67e22;">'+semForn+' item(ns) sem nenhum preço</span>' : '') + '</div>';
     return h + h2;
   }
+  // Pedido de uniforme: o OK só aparece depois da aprovação. Antes disso o botão é "Enviar para aprovação".
+  function CQ_botaoOk(jaFeito){
+    var ped = CQ.cur && CQ.cur.ped, verde = 'background:linear-gradient(135deg,#27ae60,#1e8449);color:#fff;font-weight:800;border:none;padding:11px 22px;border-radius:12px;';
+    var ok = '<button class="btn-export" style="'+verde+'" onclick="CQ_darOk()"><i class="fa-brands fa-whatsapp"></i> '+(jaFeito ? 'Refazer OK e reenviar pedidos' : 'Dar OK e enviar pedidos pela Clara')+'</button>';
+    if (!ped || ped.aprovacao_status === 'aprovado') return (ped ? '<div style="width:100%;padding:8px 12px;border-radius:8px;background:rgba(39,174,96,.14);color:#58d68d;font-size:.82rem;"><i class="fa-solid fa-circle-check"></i> Uniforme aprovado'+(ped.aprovacao_por ? ' por <b>'+esc(ped.aprovacao_por)+'</b>' : '')+(ped.aprovacao_valor ? ' (total '+money(ped.aprovacao_valor)+')' : '')+'. Pode dar o OK e enviar os pedidos.</div>' : '') + ok;
+    if (ped.aprovacao_status === 'recusado') return '<div style="width:100%;padding:8px 12px;border-radius:8px;background:rgba(231,76,60,.14);color:#ef9a9a;font-size:.84rem;"><i class="fa-solid fa-ban"></i> Pedido de uniforme <b>recusado</b>'+(ped.aprovacao_por ? ' por '+esc(ped.aprovacao_por) : '')+'.'+(ped.aprovacao_motivo ? ' Motivo: '+esc(ped.aprovacao_motivo) : '')+' A compra foi encerrada.</div>';
+    if (ped.aprovacao_status === 'aguardando') return '<div style="width:100%;padding:8px 12px;border-radius:8px;background:rgba(243,156,18,.14);color:#f5b041;font-size:.84rem;"><i class="fa-solid fa-hourglass-half"></i> Aguardando a aprovação de quem aprova uniforme'+(ped.aprovacao_valor ? ' (total '+money(ped.aprovacao_valor)+')' : '')+'. Depois da aprovação este botão vira "Dar OK e enviar pedidos".</div>'
+      + '<button class="btn-export" onclick="CQ_pedirAprovacao(true)"><i class="fa-brands fa-whatsapp"></i> Avisar de novo pela Clara</button>';
+    return '<div style="width:100%;padding:8px 12px;border-radius:8px;background:rgba(52,152,219,.14);color:#7fb8e6;font-size:.84rem;"><i class="fa-solid fa-shirt"></i> Pedido de <b>uniforme</b>: fechada a cotação, envie para aprovação. A compra só é liberada depois que aprovarem.</div>'
+      + '<button class="btn-export" style="'+verde+'" onclick="CQ_pedirAprovacao()"><i class="fa-solid fa-paper-plane"></i> Enviar para aprovação</button>';
+  }
+  window.CQ_pedirAprovacao = async function(soAvisar){
+    var d = CQ.cur, c = d.cot, ped = d.ped, cp = calcularComparativo(), quem = (typeof usuarioAtual !== 'undefined' && usuarioAtual) ? usuarioAtual.nome : null;
+    if (!ped || !c.pedido_compra_id) return;
+    if (soAvisar){
+      var r0 = await window.comprasAvisarClara({ tipo: 'uniforme_aprovacao', compra_id: c.pedido_compra_id });
+      mostrarAlerta(r0.ok ? 'A Clara avisou quem aprova.' : 'A Clara não conseguiu avisar: ' + esc(r0.erro || 'erro desconhecido'), r0.ok ? 'sucesso' : 'erro');
+      return;
+    }
+    var venc = [], tot = 0, semPreco = 0;
+    cp.linhas.forEach(function(l){
+      var e = escolhaAtual(l); if (!e){ semPreco++; return; } var m = melhorCelula(l);
+      venc.push({ cotacao_id: c.id, item_id: l.it.id, convite_id: e.v.id, valor_unitario: e.valor, automatico: !!(m && m.v.id === e.v.id), definido_por: quem, linha: l });
+      tot += Math.round(Number(l.it.quantidade || 0) * e.valor * 100) / 100;
+    });
+    if (!venc.length) return mostrarAlerta('Nenhum item tem fornecedor escolhido.', 'aviso');
+    if (semPreco) return mostrarAlerta('Ainda há ' + semPreco + ' item(ns) sem preço. Para pedir a aprovação todos os itens precisam ter fornecedor escolhido.', 'aviso');
+    var ok = await window.mostrarConfirmacao('Enviar este pedido de uniforme para aprovação?<br><br>Total cotado: <b>'+money(tot)+'</b><br><br>A Clara avisa quem aprova no WhatsApp, com o valor. A compra só é liberada depois da aprovação.', 'Enviar para aprovação', 'Enviar', 'fa-paper-plane');
+    if (!ok) return;
+    try {
+      // grava a escolha de fornecedores e os valores (é o que o aprovador vai ver); a cotação continua aberta
+      var del = await sb().from('cotacao_vencedores').delete().eq('cotacao_id', c.id); if (del.error) throw del.error;
+      var ins = await sb().from('cotacao_vencedores').insert(venc.map(function(x){ return { cotacao_id: x.cotacao_id, item_id: x.item_id, convite_id: x.convite_id, valor_unitario: x.valor_unitario, automatico: x.automatico, definido_por: x.definido_por }; })); if (ins.error) throw ins.error;
+      var vals = venc.filter(function(x){ return x.linha.it.pedido_item_id; }).map(function(x){
+        var it = x.linha.it, e = escolhaAtual(x.linha), tt = Math.round(Number(it.quantidade || 0) * x.valor_unitario * 100) / 100;
+        return { item_id: it.pedido_item_id, pedido_id: c.pedido_compra_id, produto_escolhido: it.descricao, fornecedor: e.v.fornecedor_nome, medida: it.unidade || null, valor_unitario: x.valor_unitario, valor_total: tt, origem: 'manual', escolhido_por: quem };
+      });
+      if (vals.length){ var rv = await sb().from('compras_pedido_valores').upsert(vals, { onConflict: 'item_id' }); if (rv.error) throw rv.error; }
+      var rp = await sb().rpc('uniforme_lote_pedir_aprovacao', { p_compra: c.pedido_compra_id });
+      if (rp.error) throw rp.error;
+      var rg = await window.comprasAvisarClara({ tipo: 'uniforme_aprovacao', compra_id: c.pedido_compra_id });
+      await CQ_abrir(c.id);
+      mostrarAlerta('Enviado para aprovação (total ' + money(rp.data) + ').' + (rg.ok ? ' A Clara avisou quem aprova.' : '<br><br>A Clara não conseguiu avisar agora (' + esc(rg.erro || 'sem WhatsApp cadastrado') + '). Use "Avisar de novo pela Clara" ou peça para abrirem Uniformes > Pedidos de uniforme.'), rg.ok ? 'sucesso' : 'aviso');
+    } catch(e){
+      var msg = (e && e.message) || String(e);
+      if (/uniforme_lote_pedir_aprovacao|schema cache|function/i.test(msg) && /does not exist|schema cache|Could not find/i.test(msg)) msg = 'Falta rodar o SQL uniforme_pedidos_lote.sql no Supabase. (' + msg + ')';
+      mostrarAlerta('Não consegui enviar para aprovação: ' + esc(msg), 'erro');
+    }
+  };
   window.CQ_escolher = function(itemId, convId){ CQ.escolha[itemId] = convId; CQ.escolhaManual = true; var b = $('cq-venc'); if (b) b.innerHTML = vencedoresHtml(); };
   window.CQ_voltarAuto = function(){ preencherAuto(true); var b = $('cq-venc'); if (b) b.innerHTML = vencedoresHtml(); };
   function btnCarregando(b, txt){ if (!b) return function(){}; var h = b.innerHTML; b.disabled = true; b.style.opacity = '.7'; b.style.cursor = 'wait'; b.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + txt; return function(){ b.disabled = false; b.style.opacity = ''; b.style.cursor = ''; b.innerHTML = h; }; }
@@ -25965,6 +26017,7 @@ window.precarregarListasFinanceiro = async function () {
   };
   window.CQ_darOk = async function(){
     var d = CQ.cur, c = d.cot, cp = calcularComparativo(), quem = (typeof usuarioAtual !== 'undefined' && usuarioAtual) ? usuarioAtual.nome : null;
+    if (d.ped && d.ped.aprovacao_status !== 'aprovado') return mostrarAlerta('Este pedido de uniforme ainda não foi aprovado. Use "Enviar para aprovação" e espere a decisão.', 'aviso');
     var venc = [], por = {};
     cp.linhas.forEach(function(l){
       var e = escolhaAtual(l); if (!e) return; var m = melhorCelula(l);
