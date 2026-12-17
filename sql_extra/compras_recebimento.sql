@@ -15,10 +15,13 @@
 --   2) Função compras_na_minha_unidade(unidade): o gestor passa a VER os pedidos da(s) unidade(s) dele
 --      (não só os que ele mesmo fez), porque o pedido pode ter sido feito pelo Operacional. Preço/fornecedor
 --      continuam só do Financeiro (tabela compras_pedido_valores não é tocada).
---   3) Função confirmar_recebimento_pedido(pedido, itens, nf, obs): o gestor da unidade confirma o recebimento.
+--   3) Função confirmar_recebimento_pedido(pedido, itens, nf, obs, termo): o gestor da unidade confirma o recebimento.
+--      A cada confirmação (inclusive a reposição do que faltou) o sistema gera o COMPROVANTE em PDF com a assinatura
+--      cadastrada do gestor; o link, o hash SHA-256 e o código do comprovante ficam gravados no histórico (prova).
+--      Se você já rodou a versão anterior deste arquivo, pode rodar este de novo: ele troca a função antiga pela nova.
 --
 -- PRA DESFAZER:
---   drop function if exists public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text);
+--   drop function if exists public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text, jsonb);
 --   drop policy if exists compras_pedidos_select_unidade on public.compras_pedidos;
 --   drop policy if exists compras_itens_select_unidade on public.compras_pedido_itens;
 --   (as colunas novas podem ficar)
@@ -56,7 +59,10 @@ using (exists (select 1 from public.compras_pedidos p where p.id = pedido_id and
 -- Confirmação de recebimento
 --   p_itens: [{"item_id": "<uuid>", "qtd": 3}, ...]  (quantidade que chegou AGORA; soma com o que já tinha chegado)
 --   p_nf:    [{"nome": "nf.pdf", "url": "https://..."}, ...]  (obrigatório: pelo menos 1)
-create or replace function public.confirmar_recebimento_pedido(p_pedido uuid, p_itens jsonb, p_nf jsonb, p_obs text default null)
+--   p_termo: {"nome": "...pdf", "url": "https://...", "sha256": "...", "codigo": "...", "assinado_por": "..."}  (comprovante assinado, obrigatório)
+-- A versão sem p_termo (4 argumentos) é removida: só existe a nova.
+drop function if exists public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text);
+create or replace function public.confirmar_recebimento_pedido(p_pedido uuid, p_itens jsonb, p_nf jsonb, p_obs text default null, p_termo jsonb default null)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare
     ped     public.compras_pedidos;
@@ -84,6 +90,9 @@ begin
 
     if jsonb_typeof(coalesce(p_nf, 'null'::jsonb)) <> 'array' or jsonb_array_length(p_nf) = 0 then
         raise exception 'Anexe a nota fiscal.';
+    end if;
+    if jsonb_typeof(coalesce(p_termo, 'null'::jsonb)) <> 'object' or coalesce(p_termo->>'url', '') not like 'https://%' then
+        raise exception 'O comprovante assinado é obrigatório.';
     end if;
     for nf in select * from jsonb_array_elements(p_nf) loop
         if coalesce(nf->>'url', '') not like 'https://%' then raise exception 'Anexo da nota fiscal inválido.'; end if;
@@ -115,11 +124,11 @@ begin
            recebido_ultimo_em = now(),
            recebimentos = coalesce(recebimentos, '[]'::jsonb) || jsonb_build_array(jsonb_build_object(
                'em', now(), 'por', coalesce(v_nome, '?'), 'por_id', auth.uid(),
-               'itens', v_lin, 'nf', p_nf, 'obs', nullif(btrim(coalesce(p_obs, '')), ''))),
+               'itens', v_lin, 'nf', p_nf, 'termo', p_termo, 'obs', nullif(btrim(coalesce(p_obs, '')), ''))),
            atualizado_em = now()
      where id = p_pedido;
 
     return jsonb_build_object('status', v_st, 'resumo', v_res);
 end $$;
-revoke all on function public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text) from public, anon;
-grant execute on function public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text) to authenticated;
+revoke all on function public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text, jsonb) from public, anon;
+grant execute on function public.confirmar_recebimento_pedido(uuid, jsonb, jsonb, text, jsonb) to authenticated;
