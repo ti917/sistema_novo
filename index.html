@@ -127539,6 +127539,24 @@ window.pontoMostrarReferenciaJornada = async function(b, idDiv) {
         + cel('fa-solid fa-right-from-bracket', 'Saída', ref.saida)
         + '</div>'
         + '<div style="font-size:0.68rem; margin-top:6px; color:var(--cor-texto-secundario);">' + (ref.estimada ? '<span style="color:#ffc107;">Refeição estimada no meio do plantão (ainda não configurada). </span>' : '') + 'Só referência. O horário lançado tem que ser o que o colaborador realmente fez.</div>';
+    // Leitura pelo horário (SÓ AVISO, nada é gravado): se o dia tem UMA única batida e ela caiu no campo Entrada, mas o horário
+    // dela está bem mais perto da Saída da jornada, avisa que provavelmente é a Saída. A batida real continua como está; o RH
+    // move pelo menu (⋮) da linha se for o caso.
+    try {
+        const campos4 = ['entrada', 'ida_refeicao', 'volta_refeicao', 'saida'];
+        const feitas4 = campos4.filter(function(c) { return !!window.pontoHoraEfetiva(b, c); });
+        if (feitas4.length === 1 && feitas4[0] === 'entrada') {
+            const iso = window.pontoHoraEfetiva(b, 'entrada');
+            const hhmm = window._ppHhmm(iso);
+            const pm = hhmm.split(':').map(Number); const pMin = pm[0] * 60 + pm[1];
+            const mm = function(t) { const x = t.split(':').map(Number); return x[0] * 60 + x[1]; };
+            const dEnt = Math.abs(pMin - mm(ref.entrada)), dSai = Math.abs(pMin - mm(ref.saida));
+            if (dSai < dEnt) {
+                el.insertAdjacentHTML('beforeend', '<div style="margin-top:8px; padding:8px 10px; border-radius:8px; background:rgba(255,152,0,0.10); border:1px solid rgba(255,152,0,0.45); font-size:0.72rem; line-height:1.4; color:#ffb74d;">'
+                    + '<i class="fa-solid fa-wand-magic-sparkles"></i> A única batida do dia (<b>' + hhmm + '</b>) está mais perto da <b>Saída</b> (' + ref.saida + ') do que da Entrada (' + ref.entrada + '). Provavelmente é a Saída: o sistema a mostra no campo Entrada porque foi a primeira do dia. Se for isso, use o menu (⋮) da linha para mover a batida; o horário real dela é preservado.</div>');
+            }
+        }
+    } catch (eNota) {}
     el.style.padding = '10px 12px';
 };
 window._ppHhmm = function(iso) { return iso ? new Date(iso).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', hour12: false }) : ''; };
@@ -129465,12 +129483,25 @@ window.salvarConfigRefeicao = async function(idColab) {
             adm.jornada.historico_alteracoes.sort((a, b) => new Date(a.data_inicio + 'T00:00:00') - new Date(b.data_inicio + 'T00:00:00'));
         }
 
-        const { error: erroUpdate } = await supabaseClient.from('perfis').update({ dados_admissao: adm }).eq('id', idColab);
+        const { data: linhasAlteradas, error: erroUpdate } = await supabaseClient.from('perfis').update({ dados_admissao: adm }).eq('id', idColab).select('id');
         if (erroUpdate) throw erroUpdate;
+        // O Supabase não dá erro quando uma regra de acesso (RLS) barra o update: simplesmente não altera nada.
+        // Sem essa conferência a tela dizia "salvo" e a lista continuava em "Não configurado".
+        if (!linhasAlteradas || !linhasAlteradas.length) throw new Error('o banco não gravou a alteração (nenhuma linha foi atualizada). Avise o suporte.');
+
+        // Confere lendo de volta: a refeição tem que aparecer na jornada que vale hoje.
+        const { data: conf } = await supabaseClient.from('perfis').select('dados_admissao').eq('id', idColab).single();
+        const jorConf = window.obterJornadaVigente((conf && conf.dados_admissao && conf.dados_admissao.jornada) || {});
+        const gravou = !!(jorConf && jorConf.refeicao && jorConf.refeicao.inicio === inicio && jorConf.refeicao.fim === fim);
 
         const elModal = document.getElementById('modal-config-refeicao');
         if (elModal) elModal.remove();
-        mostrarAlerta('Horário de refeição salvo! Já entrou no Histórico de Jornadas do colaborador.', 'sucesso');
+        if (gravou) {
+            mostrarAlerta('Horário de refeição salvo! Já entrou no Histórico de Jornadas do colaborador.', 'sucesso');
+        } else {
+            // Gravou, mas só passa a valer numa data futura (ou outra regra de jornada está valendo por cima).
+            mostrarAlerta('Salvei o horário, mas ele só passa a valer a partir de <b>' + formatarDataBR(dataVigencia) + '</b>. Hoje a jornada do colaborador continua sem refeição. Se quiser que valha desde já, salve de novo com a data de hoje ou anterior.', 'aviso');
+        }
         window.carregarConfigHorariosPonto();
     } catch (e) {
         mostrarAlerta('Erro ao salvar: ' + e.message, 'erro');
