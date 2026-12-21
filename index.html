@@ -6606,6 +6606,8 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
         #tela-uniformes .ugst-aba.ent .ic { color:#00bcd4; background:rgba(0,188,212,.14); }
         #tela-uniformes .ugst-aba.dev .ic { color:#ff6b6b; background:rgba(255,107,107,.14); }
         #tela-uniformes .ugst-aba.ent.ativa { border-color:#00bcd4; background:rgba(0,188,212,.10); box-shadow:0 0 0 1px #00bcd4 inset; }
+        #tela-uniformes .ugst-aba.est .ic { color:#ffc107; background:rgba(255,193,7,.14); }
+        #tela-uniformes .ugst-aba.est.ativa { border-color:#ffc107; background:rgba(255,193,7,.10); box-shadow:0 0 0 1px #ffc107 inset; }
         #tela-uniformes .ugst-aba.dev.ativa { border-color:#ff6b6b; background:rgba(255,107,107,.10); box-shadow:0 0 0 1px #ff6b6b inset; }
         [data-theme="light"] #tela-uniformes .ugst-aba { background:#fff; }
     </style>
@@ -6633,8 +6635,13 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
                 <span><span class="tt">Devolução</span><span class="ds">Desligados que devem devolver</span></span>
                 <span class="qt" id="uni-gst-qtd-dev">0</span>
             </button>
+            <button type="button" class="ugst-aba est" id="ugst-aba-est" onclick="uniGstAba('estoque')">
+                <span class="ic"><i class="fa-solid fa-boxes-stacked"></i></span>
+                <span><span class="tt">Estoque</span><span class="ds">Uniformes guardados na unidade</span></span>
+            </button>
         </div>
 
+        <div id="ugst-corpo-colab">
         <div id="ugst-info" style="border-left:4px solid #00bcd4; background:rgba(0,188,212,.08); padding:12px 15px; border-radius:8px; margin-bottom:18px; font-size:.85rem; color:var(--cor-texto-secundario);"></div>
 
         <div class="controls-escala" style="justify-content:flex-start; gap:15px; margin-bottom:18px; flex-wrap:wrap;">
@@ -6652,6 +6659,8 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
         <div id="lista-uniforme-gst" style="display:flex; flex-direction:column; gap:15px;">
             <p style="text-align:center; color:var(--cor-texto-secundario); padding:20px;">Carregando...</p>
         </div>
+        </div>
+        <div id="ugst-estoque" class="hidden"></div>
     </div>
           </section>
 
@@ -121582,6 +121591,16 @@ window._uniGstModo = 'entrega';
 // desligado que nunca teve entrega registrada: não tem o que devolver, sai da lista de devolução (o filtro "Sem entrega registrada" mostra)
 window._uniSemEntrega = function(sit) { return !!(sit && sit.temRescisao && sit.totalEntregue === 0 && !(sit.entregas || []).length && !(sit.devolucoes || []).length); };
 window.uniGstAba = function(modo) {
+    const ehEst = (modo === 'estoque');
+    document.getElementById('ugst-aba-est')?.classList.toggle('ativa', ehEst);
+    document.getElementById('ugst-corpo-colab')?.classList.toggle('hidden', ehEst);
+    document.getElementById('ugst-estoque')?.classList.toggle('hidden', !ehEst);
+    if (ehEst) {
+        document.getElementById('ugst-aba-ent')?.classList.remove('ativa');
+        document.getElementById('ugst-aba-dev')?.classList.remove('ativa');
+        window.carregarEstoqueUniforme();
+        return;
+    }
     window._uniGstModo = (modo === 'devolucao') ? 'devolucao' : 'entrega';
     const dev = window._uniGstModo === 'devolucao';
     document.getElementById('ugst-aba-ent')?.classList.toggle('ativa', !dev);
@@ -121602,6 +121621,158 @@ window.uniGstAba = function(modo) {
     }
     window.carregarListaUniforme('-gst');
 };
+// ---- ESTOQUE DE UNIFORME DA UNIDADE (3ª aba da tela Uniformes) -------------
+window._uniEstUn = '';
+window._uniEstOrdemTam = ['PP','P','M','G','GG','XG','XGG','EXG','G1','G2','G3'];
+window._uniEstEsc = function(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+window.carregarEstoqueUniforme = async function() {
+    const box = document.getElementById('ugst-estoque');
+    if (!box) return;
+    const esc = window._uniEstEsc;
+    box.innerHTML = '<p style="text-align:center; color:var(--cor-texto-secundario); padding:24px;">Carregando estoque...</p>';
+    try {
+        const unidades = await window.buscarUnidadesOficiaisPatrimonio();
+        if (!unidades.length) { box.innerHTML = '<p style="text-align:center; color:var(--cor-texto-secundario); padding:24px;">Nenhuma unidade encontrada para o seu acesso.</p>'; return; }
+        if (unidades.indexOf(window._uniEstUn) < 0) window._uniEstUn = unidades[0];
+        const un = window._uniEstUn;
+        const rEst = await supabaseClient.from('uniforme_estoque').select('peca, tamanho, saldo, atualizado_em, atualizado_por').eq('unidade', un);
+        if (rEst.error) throw rEst.error;
+        const rMov = await supabaseClient.from('uniforme_estoque_mov').select('*').eq('unidade', un).order('criado_em', { ascending: false }).limit(40);
+        if (rMov.error) throw rMov.error;
+        // pedidos aprovados, já comprados pelo Financeiro e ainda não recebidos
+        let aCaminho = 0;
+        try {
+            const rPed = await supabaseClient.from('uniforme_pedidos').select('id, lote_id, compra_pedido_id').eq('unidade', un).eq('status', 'aprovado').is('chegou_em', null).not('compra_pedido_id', 'is', null);
+            const lista = rPed.data || [];
+            if (lista.length) {
+                const rCp = await supabaseClient.from('compras_pedidos').select('id, status, etapa').in('id', Array.from(new Set(lista.map(function(x) { return x.compra_pedido_id; }))));
+                const ok = {}; (rCp.data || []).forEach(function(c) { if (c.status === 'comprado' || c.etapa === 'pedido_feito') ok[c.id] = true; });
+                const chaves = {}; lista.forEach(function(x) { if (ok[x.compra_pedido_id]) chaves[x.lote_id || x.id] = true; });
+                aCaminho = Object.keys(chaves).length;
+            }
+        } catch (eP) { console.warn('Não consegui contar pedidos a caminho:', eP); }
+
+        const linhas = rEst.data || [];
+        const ordemTam = function(t) { const i = window._uniEstOrdemTam.indexOf(String(t).toUpperCase()); return i >= 0 ? i : 100; };
+        const porPeca = {};
+        linhas.forEach(function(l) { (porPeca[l.peca] = porPeca[l.peca] || []).push(l); });
+        let totalPecas = 0, zerados = 0;
+        linhas.forEach(function(l) { totalPecas += Math.max(0, l.saldo); if (l.saldo <= 0) zerados++; });
+
+        const cardKpi = function(cor, ico, valor, rot) { return '<div style="flex:1; min-width:170px; padding:12px 16px; border:1px solid ' + cor + '55; border-radius:12px; background:' + cor + '12;"><div style="font-size:.7rem; font-weight:700; text-transform:uppercase; color:' + cor + ';"><i class="fa-solid ' + ico + '"></i> ' + rot + '</div><div style="font-size:1.6rem; font-weight:800; margin-top:2px;">' + valor + '</div></div>'; };
+        let h = '<div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; margin-bottom:16px;">'
+              + '<div style="flex:1; min-width:240px;"><label style="font-size:.78rem; color:var(--cor-texto-secundario); font-weight:700;">Unidade</label>'
+              + '<select id="uni-est-un" onchange="window._uniEstUn = this.value; window.carregarEstoqueUniforme();" style="width:100%; margin-top:4px;">'
+              + unidades.map(function(u) { return '<option value="' + esc(u) + '"' + (u === un ? ' selected' : '') + '>' + esc(u) + '</option>'; }).join('') + '</select></div>'
+              + '<div style="display:flex; gap:8px; flex-wrap:wrap;">'
+              + '<button type="button" class="btn-primary" style="font-weight:bold;" onclick="window.uniEstAbrirMov(\'entrada\')"><i class="fa-solid fa-circle-plus"></i> Entrada manual</button>'
+              + '<button type="button" class="btn-secondary" style="font-weight:bold;" onclick="window.uniEstAbrirMov(\'saida\')"><i class="fa-solid fa-circle-minus"></i> Saída / perda</button>'
+              + '<button type="button" class="btn-secondary" style="font-weight:bold;" onclick="window.uniEstAbrirMov(\'ajuste\')"><i class="fa-solid fa-pen-to-square"></i> Corrigir saldo</button>'
+              + '</div></div>';
+        if (aCaminho > 0) {
+            h += '<div style="border-left:4px solid #ffc107; background:rgba(255,193,7,.10); padding:12px 15px; border-radius:8px; margin-bottom:16px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:.88rem;">'
+               + '<span style="flex:1; min-width:220px;"><b style="color:#ffc107;"><i class="fa-solid fa-truck-fast"></i> ' + aCaminho + (aCaminho === 1 ? ' pedido a caminho' : ' pedidos a caminho') + '</b> nesta unidade. Quando o uniforme chegar, confirme o recebimento (quantidade, foto e assinatura) em Meus pedidos para ele entrar no estoque.</span>'
+               + '<button type="button" class="btn-secondary" style="border-color:#ffc107; color:#ffc107; font-weight:bold;" onclick="window.abrirPedidosUniforme()"><i class="fa-solid fa-list-check"></i> Ir para Meus pedidos</button></div>';
+        }
+        h += '<div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:18px;">'
+           + cardKpi('#00bcd4', 'fa-boxes-stacked', totalPecas, 'Peças em estoque')
+           + cardKpi(zerados ? '#ff6b6b' : '#28a745', 'fa-triangle-exclamation', zerados, 'Tamanhos zerados ou negativos')
+           + cardKpi('#ffc107', 'fa-truck-fast', aCaminho, 'Pedidos a caminho') + '</div>';
+
+        h += '<div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-bottom:22px;">';
+        window.UNIFORME_ITENS.forEach(function(it) {
+            const ls = (porPeca[it.rot] || []).slice().sort(function(a, b) { const d = ordemTam(a.tamanho) - ordemTam(b.tamanho); return d || String(a.tamanho).localeCompare(String(b.tamanho), 'pt-BR', { numeric: true }); });
+            const tot = ls.reduce(function(s, l) { return s + Math.max(0, l.saldo); }, 0);
+            h += '<div style="border:1px solid var(--cor-borda); border-radius:12px; background:rgba(0,0,0,.14); overflow:hidden;">'
+               + '<div style="display:flex; align-items:center; gap:10px; padding:11px 14px; border-bottom:1px solid var(--cor-borda);"><span style="color:#00bcd4;"><i class="fa-solid ' + it.icone + '"></i></span><b style="flex:1;">' + it.rot + '</b><span style="font-size:.8rem; color:var(--cor-texto-secundario);">total ' + tot + '</span></div>';
+            if (!ls.length) h += '<div style="padding:14px; font-size:.84rem; color:var(--cor-texto-secundario);">Nenhum registro ainda.</div>';
+            ls.forEach(function(l) {
+                const cor = l.saldo < 0 ? '#ff6b6b' : (l.saldo === 0 ? '#ffc107' : '#28a745');
+                const rotTam = l.tamanho === 'SEM TAMANHO' ? 'Sem tamanho' : (it.k === 'sapato' ? 'Nº ' + l.tamanho : 'Tam. ' + l.tamanho);
+                h += '<div style="display:flex; align-items:center; gap:10px; padding:9px 14px; border-top:1px solid rgba(255,255,255,.05);">'
+                   + '<span style="flex:1; font-size:.9rem;">' + esc(rotTam) + '</span>'
+                   + '<b style="color:' + cor + '; font-size:1.05rem; min-width:34px; text-align:right;">' + l.saldo + '</b>'
+                   + '<button type="button" class="btn-secondary" style="padding:4px 9px; font-size:.72rem;" title="Corrigir este saldo" onclick="window.uniEstAbrirMov(\'ajuste\', \'' + esc(l.peca) + '\', \'' + esc(l.tamanho) + '\', ' + l.saldo + ')"><i class="fa-solid fa-pen"></i></button></div>';
+            });
+            h += '</div>';
+        });
+        h += '</div>';
+
+        h += '<h4 style="margin:0 0 10px; color:#00bcd4;"><i class="fa-solid fa-clock-rotate-left"></i> Últimas movimentações</h4>';
+        const movs = rMov.data || [];
+        if (!movs.length) h += '<p style="color:var(--cor-texto-secundario); font-size:.88rem;">Nenhuma movimentação ainda.</p>';
+        else {
+            const origem = { pedido: 'Recebimento de pedido', entrega: 'Entrega a colaborador', manual: 'Lançamento manual', estorno: 'Estorno' };
+            h += '<div style="display:flex; flex-direction:column; gap:6px;">';
+            movs.forEach(function(m) {
+                const cor = m.tipo === 'entrada' ? '#28a745' : (m.tipo === 'saida' ? '#ff6b6b' : '#ffc107');
+                const sinal = m.quantidade > 0 ? '+' + m.quantidade : String(m.quantidade);
+                let quando = ''; try { quando = new Date(m.criado_em).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch (e) {}
+                h += '<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:9px 12px; border-left:4px solid ' + cor + '; background:rgba(0,0,0,.16); border-radius:8px; font-size:.84rem;">'
+                   + '<b style="color:' + cor + '; min-width:38px;">' + sinal + '</b>'
+                   + '<span style="flex:1; min-width:200px;">' + esc(m.peca) + ' ' + (m.tamanho === 'SEM TAMANHO' ? '' : esc(m.tamanho)) + ' <span style="color:var(--cor-texto-secundario);">(saldo ' + m.saldo_antes + ' &rarr; ' + m.saldo_depois + ')</span>'
+                   + '<br><span style="color:var(--cor-texto-secundario); font-size:.78rem;">' + (origem[m.origem] || esc(m.origem)) + (m.observacao ? ' &middot; ' + esc(m.observacao) : '') + '</span></span>'
+                   + '<span style="font-size:.76rem; color:var(--cor-texto-secundario); text-align:right;">' + esc(m.por_nome || '') + '<br>' + quando + '</span></div>';
+            });
+            h += '</div>';
+        }
+        box.innerHTML = h;
+    } catch (e) {
+        console.error('Erro ao carregar estoque de uniforme:', e);
+        box.innerHTML = '<div style="border-left:4px solid #ff6b6b; background:rgba(255,107,107,.08); padding:14px 16px; border-radius:8px; font-size:.88rem;"><b style="color:#ff6b6b;">Não consegui carregar o estoque.</b><br>' + window._uniEstEsc(e.message || e) + '<br><span style="color:var(--cor-texto-secundario);">Se for a primeira vez, o SQL <b>uniforme_estoque.sql</b> ainda precisa ser rodado no Supabase.</span></div>';
+    }
+};
+
+// Janela de lançamento manual (entrada, saída/perda ou correção de saldo)
+window.uniEstAbrirMov = function(tipo, peca, tamanho, saldoAtual) {
+    let m = document.getElementById('modal-uni-est');
+    if (!m) { m = document.createElement('div'); m.id = 'modal-uni-est'; m.className = 'modal-arquivo-overlay hidden'; m.style.zIndex = '10060'; document.body.appendChild(m); }
+    const esc = window._uniEstEsc;
+    const titulos = { entrada: 'Entrada manual de uniforme', saida: 'Saída / perda de uniforme', ajuste: 'Corrigir saldo do estoque' };
+    const cores = { entrada: '#28a745', saida: '#ff6b6b', ajuste: '#ffc107' };
+    const avisos = {
+        entrada: 'Use quando entrar uniforme sem pedido (sobra, doação, transferência). Uniforme comprado pelo Financeiro entra pelo recebimento em Meus pedidos.',
+        saida: 'Use para perda, dano ou uniforme enviado a outra unidade. A entrega ao colaborador baixa sozinha. Escreva o motivo.',
+        ajuste: 'Informe a quantidade REAL contada na prateleira. O sistema ajusta o saldo e guarda a diferença no histórico. Escreva o motivo.'
+    };
+    const campo = 'width:100%; margin-top:4px;';
+    m.innerHTML = '<div class="modal-conteudo" style="max-width:480px; width:94vw; padding:24px 26px; text-align:left; border:1px solid ' + cores[tipo] + '88; position:relative;">'
+        + '<h3 style="margin:0 0 6px; color:' + cores[tipo] + ';">' + titulos[tipo] + '</h3>'
+        + '<p style="margin:0 0 14px; font-size:.82rem; color:var(--cor-texto-secundario);">Unidade: <b>' + esc(window._uniEstUn) + '</b>. ' + avisos[tipo] + '</p>'
+        + '<input type="hidden" id="uni-est-tipo" value="' + tipo + '">'
+        + '<label style="font-size:.78rem; font-weight:700;">Peça</label><select id="uni-est-peca" style="' + campo + '">'
+        + window.UNIFORME_ITENS.map(function(it) { return '<option value="' + it.rot + '"' + (it.rot === peca ? ' selected' : '') + '>' + it.rot + '</option>'; }).join('') + '</select>'
+        + '<label style="font-size:.78rem; font-weight:700; display:block; margin-top:10px;">Tamanho / número</label>'
+        + '<input type="text" id="uni-est-tam" maxlength="12" placeholder="Ex.: M, GG, 44 (sapato: 41). Vazio = sem tamanho" value="' + (tamanho && tamanho !== 'SEM TAMANHO' ? esc(tamanho) : '') + '" style="' + campo + '">'
+        + '<label style="font-size:.78rem; font-weight:700; display:block; margin-top:10px;">' + (tipo === 'ajuste' ? 'Quantidade real contada' : 'Quantidade') + '</label>'
+        + '<input type="number" id="uni-est-qtd" min="0" max="100000" step="1" value="' + (tipo === 'ajuste' && saldoAtual != null ? saldoAtual : '') + '" style="' + campo + '">'
+        + '<label style="font-size:.78rem; font-weight:700; display:block; margin-top:10px;">Motivo' + (tipo === 'entrada' ? ' (opcional)' : ' (obrigatório)') + '</label>'
+        + '<textarea id="uni-est-obs" rows="2" style="' + campo + '" placeholder="Ex.: contagem do dia, peça rasgada..."></textarea>'
+        + '<div style="display:flex; justify-content:space-between; gap:10px; margin-top:18px;">'
+        + '<button type="button" class="btn-secondary" onclick="document.getElementById(\'modal-uni-est\').classList.add(\'hidden\')">Cancelar</button>'
+        + '<button type="button" class="btn-primary" id="uni-est-salvar" style="font-weight:bold;" onclick="window.uniEstSalvarMov()"><i class="fa-solid fa-floppy-disk"></i> Salvar</button></div></div>';
+    m.classList.remove('hidden');
+};
+window.uniEstSalvarMov = async function() {
+    const tipo = document.getElementById('uni-est-tipo').value;
+    const peca = document.getElementById('uni-est-peca').value;
+    const tam = document.getElementById('uni-est-tam').value.trim();
+    const qtdTxt = document.getElementById('uni-est-qtd').value;
+    const obs = document.getElementById('uni-est-obs').value.trim();
+    const qtd = parseInt(qtdTxt, 10);
+    if (qtdTxt === '' || isNaN(qtd) || qtd < 0) return mostrarAlerta('Informe a quantidade.', 'aviso');
+    if (tipo !== 'ajuste' && qtd === 0) return mostrarAlerta('A quantidade precisa ser maior que zero.', 'aviso');
+    if (tipo !== 'entrada' && !obs) return mostrarAlerta('Escreva o motivo.', 'aviso');
+    const btn = document.getElementById('uni-est-salvar'); btn.disabled = true;
+    try {
+        const { error } = await supabaseClient.rpc('uniforme_estoque_mover', { p_unidade: window._uniEstUn, p_tipo: tipo, p_itens: [{ peca: peca, tamanho: tam, qtd: qtd }], p_origem: 'manual', p_ref: null, p_obs: obs || null });
+        if (error) throw error;
+        document.getElementById('modal-uni-est').classList.add('hidden');
+        mostrarAlerta('Estoque atualizado.', 'sucesso');
+        window.carregarEstoqueUniforme();
+    } catch (e) { btn.disabled = false; mostrarAlerta('Não consegui salvar: ' + (e.message || e), 'erro'); }
+};
+
 window.abrirTelaUniformes = function() { window.uniGstAba(window._uniGstModo || 'entrega'); };
 
 window.carregarListaUniforme = async function(sfxParam) {
