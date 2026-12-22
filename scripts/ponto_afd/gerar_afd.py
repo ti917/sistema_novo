@@ -43,6 +43,15 @@ def num(v, n):
     return s.rjust(n, "0")
 
 
+def num_ou_branco(v, n):
+    """Campo numerico opcional (CNO/CAEPF): sem valor vai em BRANCO (espacos), nao com zeros.
+    Orientacao da advogada (22/12/2026): o leiaute manda preencher com espacos as posicoes nao utilizadas."""
+    s = "".join(ch for ch in str(v or "") if ch.isdigit())
+    if not s or int(s) == 0:
+        return " " * n
+    return num(s, n)
+
+
 def alfa(v, n):
     s = str(v or "")
     # ISO-8859-1: troca o que nao existe nela por '?', corta e completa com espaco
@@ -167,7 +176,7 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_in
         nsr = num(ev["nsr"], 9)
         if t == 2:
             corpo = (nsr + "2" + dh(ev["data_hora"]) + num(d.get("cpf_resp") or emp.get("cpf_resp"), 14)
-                     + "1" + cnpj + num(d.get("cno"), 14) + alfa(d.get("razao") or emp["razao"], 150)
+                     + "1" + cnpj + num_ou_branco(d.get("cno"), 14) + alfa(d.get("razao") or emp["razao"], 150)
                      + alfa(local_posto(d.get("local") or emp.get("local"), postos), 100))
             linhas.append((ev["nsr"], com_crc(corpo)))
         elif t == 5:
@@ -203,7 +212,7 @@ def montar_afd(emp, eventos, batidas, perfis, ini, fim, gerado_em, inpi, hash_in
 
     ultimo = max([int(n) for n, _ in linhas] or [0])
     ident = emp.get("tipo_ident", "1")
-    cab = ("000000000" + "1" + ident + cnpj + num(emp.get("cno"), 14) + alfa(emp["razao"], 150)
+    cab = ("000000000" + "1" + ident + cnpj + num_ou_branco(emp.get("cno"), 14) + alfa(emp["razao"], 150)
            + num(inpi, 17) + ini + fim + dh(gerado_em) + "004" + "1" + num(emp.get("dev_cnpj") or cnpj, 14)
            + alfa("", 30))
     saidas = [com_crc(cab)] + [t for _, t in linhas]
