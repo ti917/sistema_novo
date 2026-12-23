@@ -51,7 +51,7 @@ def _quando(iso):
     return d.strftime("%d/%m/%Y"), d.strftime("%H:%M:%S") + " (UTC-03:00)"
 
 
-def montar_pdf(caminho, b, colab, emp, inpi="", h="", postos=None):
+def montar_pdf(caminho, b, colab, emp, inpi="", h="", postos=None, assinado=False):
     """b: linha de ponto_batidas; colab: dict(nome, cpf); emp: dict(cnpj, razao, local)."""
     data, hora = _quando(b["data_hora"])
     rascunho = not inpi
@@ -64,7 +64,7 @@ def montar_pdf(caminho, b, colab, emp, inpi="", h="", postos=None):
     if rascunho:
         c.setFont("Helvetica-Bold", 9)
         c.setFillColorRGB(0.75, 0.1, 0.1)
-        c.drawCentredString(W / 2, y, "RASCUNHO - sem numero do INPI e sem assinatura digital")
+        c.drawCentredString(W / 2, y, "RASCUNHO - sem numero do INPI" + ("" if assinado else " e sem assinatura digital"))
         c.setFillColorRGB(0, 0, 0)
     y -= 26
     linhas = [
