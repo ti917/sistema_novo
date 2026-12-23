@@ -13406,6 +13406,7 @@ window.lancarNotaRecebida = async function(id) {
             <h3 style="margin:0 0 6px; color:var(--cor-acento);">Lançar nota ${esc((ehNfe ? window.nfNumFmt(n.numero) : n.numero) || '')}</h3>
             <p style="font-size:0.85rem; color:var(--cor-texto-secundario); margin:0 0 16px;">${ehNfe ? 'Essa nota só fica como <b>Já lançada</b> quando os dois destinos estiverem feitos (ou marcados como "não se aplica").' : 'Lance essa nota no centro de custo da unidade.'}</p>
             ${ehNfe ? `<div id="lnr-almox" style="border:1px solid var(--cor-borda); border-radius:10px; padding:12px 14px; margin-bottom:10px;"><i class="fa-solid fa-spinner fa-spin"></i> Conferindo Almoxarifado...</div>` : ''}
+            ${ehNfe ? `<div id="lnr-unif"></div>` : ''}
             <div id="lnr-cc" style="border:1px solid var(--cor-borda); border-radius:10px; padding:12px 14px;">
                 <div id="lnr-cc-topo"><i class="fa-solid fa-spinner fa-spin"></i> Conferindo Centro de Custo...</div>
                 <div id="lnr-cc-corpo" style="display:none; margin-top:10px;">
@@ -13442,6 +13443,7 @@ window.lancarNotaRecebida = async function(id) {
                 <i class="fa-solid fa-boxes-stacked" style="color:var(--cor-acento);"></i>
                 <span style="text-align:left;">Lançar no Almoxarifado<br><span style="font-weight:normal; font-size:0.75rem; color:var(--cor-texto-secundario);">Preenche itens e anexa o PDF sozinho</span></span></button>${linkNa('almox')}`;
     }
+    if (ehNfe) window._unifNfPintarBox(n, id, est);
     const topo = document.getElementById('lnr-cc-topo'), corpo = document.getElementById('lnr-cc-corpo');
     if (est.cc) { topo.innerHTML = linhaFeito('Centro de Custo', est.cc); }
     else if (est.na.includes('cc')) { topo.innerHTML = linhaNa('Centro de Custo', 'cc'); }
@@ -13457,6 +13459,216 @@ window.lancarNotaRecebida = async function(id) {
             aviso.innerHTML = '<i class="fa-solid fa-circle-info"></i> Não consegui identificar a unidade sozinho — escolha acima.';
         }
     }
+};
+
+// =====================================================================================
+// ESTOQUE DE UNIFORMES PELA NOTA FISCAL (23/12/2026)
+// Quando a NF recebida é de uniforme, o Financeiro lança as peças direto no estoque de uniformes da unidade
+// (o mesmo que os gestores usam no RH), ligando a nota ao pedido de uniforme. Quem chama é o banco
+// (função uniforme_estoque_entrada_nf, só Admin). O recebimento assinado do gestor NÃO soma mais no estoque.
+// =====================================================================================
+window._unifNfNorm = function(t) { return String(t == null ? '' : t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim(); };
+window._unifNfEsc = function(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); };
+window._unifNfRef = function(n) {
+    if (n && n.chave_acesso) return String(n.chave_acesso).trim();
+    return 'NF ' + String(n && n.numero || '').trim() + ' | ' + window._unifNfNorm(typeof _nfeDecodificaEntidades === 'function' ? _nfeDecodificaEntidades(n && n.emitente_nome) : (n && n.emitente_nome));
+};
+// Itens da nota (descrição e quantidade) lidos do XML
+window._unifNfItensXml = function(n) {
+    try {
+        const xml = new DOMParser().parseFromString(String((n && (n.xml_completo || n.xml_raw)) || ''), 'text/xml');
+        return Array.from(xml.getElementsByTagName('det')).map(det => {
+            const g = (tag) => { const e = det.getElementsByTagName(tag)[0]; return e ? String(e.textContent || '').trim() : ''; };
+            return { desc: g('xProd'), qtd: parseFloat(g('qCom')) || 0 };
+        }).filter(i => i.desc);
+    } catch (e) { return []; }
+};
+window._unifNfEhUniforme = function(itens) {
+    return (itens || []).some(i => /\b(UNIFORME|UNIFORMES|CAMISA|CAMISAS|CAMISETA|CAMISETAS|CALCA|CALCAS|SAPATO|SAPATOS|AGASALHO|AGASALHOS|JALECO|JALECOS)\b/.test(window._unifNfNorm(i.desc)));
+};
+window._unifNfPintarBox = async function(n, id, est) {
+    const box = document.getElementById('lnr-unif');
+    if (!box) return;
+    const esc = window._unifNfEsc;
+    const ref = window._unifNfRef(n);
+    let entr = null;
+    try {
+        const r = await supabaseClient.from('uniforme_nf_entradas').select('unidade, criado_em, por_nome').eq('nf_ref', ref).limit(1);
+        if (!r.error) entr = (r.data || [])[0] || null;
+    } catch (e) { console.warn(e); }
+    if (!document.getElementById('lnr-unif')) return;
+    const estilo = 'border:1px solid var(--cor-borda); border-radius:10px; padding:12px 14px; margin-bottom:10px;';
+    if (entr) {
+        let quando = '';
+        try { const d = new Date(entr.criado_em); quando = d.toLocaleDateString('pt-BR') + ' às ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); } catch (e) { /* sem data */ }
+        box.style.cssText = estilo;
+        box.innerHTML = '<div style="color:#2ecc71; font-weight:bold;"><i class="fa-solid fa-circle-check"></i> Estoque de uniformes: já lançado</div>'
+            + '<div style="font-size:0.78rem; color:var(--cor-texto-secundario); margin-top:5px; display:flex; flex-wrap:wrap; gap:4px 14px;"><span><i class="fa-solid fa-building"></i> ' + esc(entr.unidade) + '</span>'
+            + (quando ? '<span><i class="fa-regular fa-clock"></i> ' + esc(quando) + '</span>' : '') + (entr.por_nome ? '<span><i class="fa-solid fa-user"></i> ' + esc(entr.por_nome) + '</span>' : '') + '</div>';
+        return;
+    }
+    let ehUnif = false;
+    try { await window._nfGarantirXml(n); ehUnif = window._unifNfEhUniforme(window._unifNfItensXml(n)); } catch (e) { console.warn(e); }
+    if (!document.getElementById('lnr-unif')) return;
+    if (ehUnif) {
+        box.style.cssText = estilo + 'border-color:rgba(52,152,219,.55); background:rgba(52,152,219,.07);';
+        box.innerHTML = '<div style="font-size:0.8rem; color:#7fb8e6; margin-bottom:8px;"><i class="fa-solid fa-shirt"></i> Esta nota parece ser de <b>uniforme</b>.</div>'
+            + '<button type="button" class="nf-btn" style="width:100%; justify-content:flex-start; padding:12px 14px;" onclick="window.lancarNotaNoEstoqueUniformes(\'' + id + '\')">'
+            + '<i class="fa-solid fa-shirt" style="color:var(--cor-acento);"></i>'
+            + '<span style="text-align:left;">Lançar no estoque de uniformes<br><span style="font-weight:normal; font-size:0.75rem; color:var(--cor-texto-secundario);">Liga a nota ao pedido da unidade e soma as peças no estoque dos gestores</span></span></button>'
+            + '<div style="margin-top:6px; font-size:0.74rem; color:var(--cor-texto-secundario);">Depois de lançar, o Almoxarifado fica como "não se aplica" (uniforme não entra no estoque geral).</div>';
+    } else {
+        box.style.cssText = 'margin:-2px 0 10px; text-align:right;';
+        box.innerHTML = '<a href="javascript:void(0)" style="font-size:0.75rem; color:var(--cor-texto-secundario);" onclick="window.lancarNotaNoEstoqueUniformes(\'' + id + '\')"><i class="fa-solid fa-shirt"></i> É nota de uniforme? Lançar no estoque de uniformes</a>';
+    }
+};
+
+// Peças de um pedido de uniforme, no mesmo formato que o banco usa: [{peca, tamanho, modelo, qtd}]
+window._unifNfPecasDoPedido = function(ped) {
+    const out = [];
+    [['camisa', 'Camiseta'], ['calca', 'Calça'], ['sapato', 'Sapato'], ['agasalho', 'Agasalho']].forEach(par => {
+        const q = parseInt((ped.itens || {})[par[0]], 10) || 0;
+        if (q > 0) out.push({ peca: par[1], tamanho: window._unifNfNorm((ped.tamanhos || {})[par[0]]) || 'SEM TAMANHO', modelo: window._unifNfNorm((ped.modelos || {})[par[0]]), qtd: q });
+    });
+    return out;
+};
+
+window.lancarNotaNoEstoqueUniformes = async function(id) {
+    const n = (window.__notasNFeCloudPorId || {})[id];
+    if (!n) return;
+    const esc = window._unifNfEsc;
+    document.getElementById('modal-unif-nf')?.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+    <div id="modal-unif-nf" class="modal-overlay" style="z-index: 100050;">
+        <div class="glass-card" style="width:100%; max-width:760px; max-height:90vh; overflow-y:auto; border-top:4px solid var(--cor-acento); padding:25px; position:relative;">
+            <button type="button" onclick="document.getElementById('modal-unif-nf').remove()" style="position:absolute; top:12px; right:15px; background:none; border:none; color:var(--cor-texto-secundario); cursor:pointer; font-size:1.4rem;"><i class="fa-solid fa-xmark"></i></button>
+            <h3 style="margin:0 0 6px; color:var(--cor-acento);"><i class="fa-solid fa-shirt"></i> Lançar no estoque de uniformes</h3>
+            <p style="font-size:0.85rem; color:var(--cor-texto-secundario); margin:0 0 14px;">Nota <b>${esc(window.nfNumFmt ? window.nfNumFmt(n.numero) : n.numero)}</b> — ${esc(typeof _nfeDecodificaEntidades === 'function' ? _nfeDecodificaEntidades(n.emitente_nome) : n.emitente_nome)}</p>
+            <div id="unif-corpo"><i class="fa-solid fa-spinner fa-spin"></i> Carregando pedidos de uniforme...</div>
+        </div>
+    </div>`);
+    const corpo = () => document.getElementById('unif-corpo');
+    const st = window._unifNf = { id, n, ref: window._unifNfRef(n), pedidos: [], entradas: [], corte: null, un: '', marcados: {}, manual: [], erro: '' };
+    try {
+        await window._nfGarantirXml(n);
+        st.itensNf = window._unifNfItensXml(n);
+        const rc = await supabaseClient.from('uniforme_estoque_nf_corte').select('corte').limit(1);
+        if (rc.error) throw rc.error;
+        st.corte = rc.data && rc.data[0] ? new Date(rc.data[0].corte) : null;
+        const rp = await supabaseClient.from('uniforme_pedidos').select('id, criado_em, gestor_nome, colaborador_nome, unidade, status, itens, tamanhos, modelos, lote_id, recebimento').eq('status', 'aprovado').order('criado_em', { ascending: false }).limit(800);
+        if (rp.error) throw rp.error;
+        st.bloqueados = 0;
+        st.pedidos = (rp.data || []).filter(p => {
+            const em = p.recebimento && p.recebimento.em ? new Date(p.recebimento.em) : null;
+            if (em && st.corte && em < st.corte) { st.bloqueados++; return false; }
+            return true;
+        });
+        const re = await supabaseClient.from('uniforme_nf_entradas').select('unidade, nf_ref, pedidos, itens');
+        if (re.error) throw re.error;
+        st.entradas = re.data || [];
+        let achada = null;
+        try { achada = await window._nfDetectarUnidadeRecebida(n); } catch (e) { /* sem unidade sugerida */ }
+        const unidades = Array.from(new Set(st.pedidos.map(p => p.unidade))).sort((a, b) => String(a).localeCompare(String(b)));
+        st.unidades = unidades;
+        const sug = achada && achada.cc ? window._unifNfNorm(achada.cc.nome_unidade) : '';
+        st.un = unidades.find(u => window._unifNfNorm(u) === sug) || (unidades.length === 1 ? unidades[0] : '');
+        st.sugerida = !!(st.un && sug);
+    } catch (e) {
+        const m = String((e && e.message) || e);
+        if (!corpo()) return;
+        corpo().innerHTML = '<div style="color:#ef9a9a;"><i class="fa-solid fa-triangle-exclamation"></i> ' + (/uniforme_estoque_nf_corte|uniforme_nf_entradas|does not exist|schema cache/i.test(m) ? 'Falta rodar o SQL <b>uniforme_estoque_nf.sql</b> no Supabase.' : 'Não consegui carregar: ' + esc(m)) + '</div>';
+        return;
+    }
+    window._unifNfRender();
+};
+
+window._unifNfLinhas = function() {
+    const st = window._unifNf;
+    const peds = st.pedidos.filter(p => p.unidade === st.un && st.marcados[p.id]);
+    const mapa = {};
+    const chave = (l) => l.peca + '|' + l.tamanho + '|' + l.modelo;
+    peds.forEach(p => window._unifNfPecasDoPedido(p).forEach(l => { const k = chave(l); (mapa[k] = mapa[k] || { peca: l.peca, tamanho: l.tamanho, modelo: l.modelo, pedido: 0, ja: 0 }).pedido += l.qtd; }));
+    const ids = peds.map(p => p.id);
+    st.entradas.filter(e => e.unidade === st.un && (e.pedidos || []).some(x => ids.includes(x))).forEach(e => (e.itens || []).forEach(l => {
+        const k = chave({ peca: l.peca, tamanho: l.tamanho || 'SEM TAMANHO', modelo: l.modelo || '' });
+        if (mapa[k]) mapa[k].ja += parseInt(l.qtd, 10) || 0;
+    }));
+    return Object.keys(mapa).map(k => mapa[k]).sort((a, b) => (a.peca + a.tamanho).localeCompare(b.peca + b.tamanho));
+};
+
+window._unifNfRender = function() {
+    const st = window._unifNf, box = document.getElementById('unif-corpo');
+    if (!st || !box) return;
+    const esc = window._unifNfEsc;
+    const nfTxt = (st.itensNf || []).slice(0, 8).map(i => esc(i.desc) + ' <b>(' + i.qtd + ')</b>').join('<br>') + ((st.itensNf || []).length > 8 ? '<br>… e mais ' + (st.itensNf.length - 8) : '');
+    let h = '<div style="font-size:0.78rem; color:var(--cor-texto-secundario); border:1px solid var(--cor-borda); border-radius:8px; padding:8px 12px; margin-bottom:12px; max-height:110px; overflow:auto;"><b>Itens da nota:</b><br>' + (nfTxt || 'não consegui ler os itens do XML') + '</div>';
+    h += '<label style="font-size:0.8rem; font-weight:bold;">Unidade</label><select id="unif-un" class="modern-input" style="margin-bottom:6px;" onchange="window._unifNf.un=this.value; window._unifNf.marcados={}; window._unifNfRender();"><option value="">Selecione a unidade...</option>'
+        + st.unidades.map(u => '<option value="' + esc(u) + '"' + (u === st.un ? ' selected' : '') + '>' + esc(u) + '</option>').join('') + '</select>';
+    if (st.sugerida) h += '<div style="font-size:0.76rem; color:#2ecc71; margin-bottom:6px;"><i class="fa-solid fa-circle-check"></i> Unidade identificada pela nota. Confira.</div>';
+    if (!st.unidades.length) h += '<div style="font-size:0.82rem; color:#f5b041; margin:6px 0;"><i class="fa-solid fa-circle-info"></i> Não há pedido de uniforme aprovado esperando entrada. Você ainda pode lançar as peças à mão abaixo.</div>';
+    if (st.bloqueados) h += '<div style="font-size:0.74rem; color:var(--cor-texto-secundario); margin:4px 0;">' + st.bloqueados + ' pedido(s) já entraram no estoque pelo recebimento do gestor (antes desta mudança) e não aparecem aqui, para não contar em dobro.</div>';
+    if (st.un) {
+        const peds = st.pedidos.filter(p => p.unidade === st.un);
+        if (peds.length && !Object.keys(st.marcados).length && !st.marcadosIniciados) { peds.forEach(p => { st.marcados[p.id] = true; }); st.marcadosIniciados = true; }
+        h += '<div style="margin:10px 0 4px; font-size:0.8rem; font-weight:bold;">Pedidos desta unidade</div><div style="border:1px solid var(--cor-borda); border-radius:8px; max-height:150px; overflow:auto;">';
+        h += peds.length ? peds.map(p => {
+            const resumo = window._unifNfPecasDoPedido(p).map(l => l.qtd + '× ' + l.peca + (l.tamanho !== 'SEM TAMANHO' ? ' ' + l.tamanho : '')).join(', ');
+            const quando = new Date(p.criado_em).toLocaleDateString('pt-BR');
+            return '<label style="display:flex; gap:10px; align-items:flex-start; padding:8px 12px; border-bottom:1px solid var(--cor-borda); cursor:pointer; font-size:0.8rem;"><input type="checkbox" ' + (st.marcados[p.id] ? 'checked' : '') + ' onchange="window._unifNf.marcados[\'' + p.id + '\']=this.checked; window._unifNfRender();" style="margin-top:3px;"><span><b>' + esc(p.colaborador_nome || '—') + '</b> · pedido de ' + esc(quando) + ' · gestor ' + esc(p.gestor_nome || '—') + '<br><span style="color:var(--cor-texto-secundario);">' + esc(resumo) + '</span></span></label>';
+        }).join('') : '<div style="padding:10px 12px; font-size:0.8rem; color:var(--cor-texto-secundario);">Nenhum pedido aprovado aguardando entrada nesta unidade.</div>';
+        h += '</div>';
+        const linhas = window._unifNfLinhas();
+        h += '<div style="margin:14px 0 4px; font-size:0.8rem; font-weight:bold;">Peças a lançar no estoque</div><table style="width:100%; border-collapse:collapse; font-size:0.8rem;"><thead><tr style="text-align:left; color:var(--cor-texto-secundario);"><th style="padding:4px 6px;">Peça</th><th>Tamanho</th><th>Modelo</th><th>Pedido</th><th>Já lançado por NF</th><th style="width:90px;">Lançar agora</th></tr></thead><tbody>';
+        h += linhas.length ? linhas.map((l, i) => '<tr style="border-top:1px solid var(--cor-borda);"><td style="padding:6px;">' + esc(l.peca) + '</td><td>' + esc(l.tamanho) + '</td><td>' + esc(l.modelo || '—') + '</td><td>' + l.pedido + '</td><td>' + l.ja + '</td><td><input type="number" min="0" id="unif-q-' + i + '" class="modern-input" style="padding:4px 8px;" value="' + Math.max(l.pedido - l.ja, 0) + '"></td></tr>').join('') : '<tr><td colspan="6" style="padding:8px 6px; color:var(--cor-texto-secundario);">Marque um pedido acima para trazer as peças e tamanhos.</td></tr>';
+        h += st.manual.map((l, i) => '<tr style="border-top:1px solid var(--cor-borda);"><td style="padding:6px;">' + esc(l.peca) + '</td><td>' + esc(l.tamanho) + '</td><td>' + esc(l.modelo || '—') + '</td><td colspan="2" style="color:var(--cor-texto-secundario);">à mão</td><td>' + l.qtd + ' <a href="javascript:void(0)" onclick="window._unifNf.manual.splice(' + i + ',1); window._unifNfRender();" style="color:#ef9a9a; margin-left:6px;"><i class="fa-solid fa-xmark"></i></a></td></tr>').join('');
+        h += '</tbody></table>';
+        h += '<div style="margin-top:10px; padding:10px 12px; border:1px dashed var(--cor-borda); border-radius:8px; font-size:0.78rem;"><b>Peça fora do pedido (à mão):</b><div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;"><select id="unif-m-peca" class="modern-input" style="width:120px; padding:4px 8px;"><option>Camiseta</option><option>Calça</option><option>Sapato</option><option>Agasalho</option></select><input id="unif-m-tam" class="modern-input" placeholder="Tamanho" style="width:90px; padding:4px 8px;"><input id="unif-m-mod" class="modern-input" placeholder="Modelo (opcional)" style="width:150px; padding:4px 8px;"><input id="unif-m-qtd" type="number" min="1" class="modern-input" placeholder="Qtd" style="width:70px; padding:4px 8px;"><button type="button" class="nf-btn" onclick="window._unifNfAddManual()">Adicionar</button></div></div>';
+    }
+    h += '<div style="display:flex; justify-content:space-between; gap:10px; margin-top:18px;"><button type="button" class="nf-btn" onclick="document.getElementById(\'modal-unif-nf\').remove()">Cancelar</button><button type="button" class="btn-success" id="unif-salvar" style="background:var(--cor-acento); color:#000;" onclick="window._unifNfSalvar()"' + (st.un ? '' : ' disabled') + '><i class="fa-solid fa-floppy-disk"></i> Lançar no estoque</button></div>';
+    box.innerHTML = h;
+};
+
+window._unifNfAddManual = function() {
+    const st = window._unifNf;
+    const peca = document.getElementById('unif-m-peca').value, qtd = parseInt(document.getElementById('unif-m-qtd').value, 10);
+    if (!(qtd > 0)) return mostrarAlerta('Informe a quantidade da peça.', 'aviso');
+    st.manual.push({ peca, tamanho: window._unifNfNorm(document.getElementById('unif-m-tam').value) || 'SEM TAMANHO', modelo: window._unifNfNorm(document.getElementById('unif-m-mod').value), qtd });
+    window._unifNfRender();
+};
+
+window._unifNfSalvar = async function() {
+    const st = window._unifNf;
+    if (!st || !st.un) return mostrarAlerta('Escolha a unidade.', 'aviso');
+    const linhas = window._unifNfLinhas();
+    const itens = [];
+    linhas.forEach((l, i) => { const q = parseInt((document.getElementById('unif-q-' + i) || {}).value, 10) || 0; if (q > 0) itens.push({ peca: l.peca, tamanho: l.tamanho, modelo: l.modelo, qtd: q }); });
+    st.manual.forEach(l => itens.push({ peca: l.peca, tamanho: l.tamanho, modelo: l.modelo, qtd: l.qtd }));
+    if (!itens.length) return mostrarAlerta('Informe a quantidade de pelo menos uma peça.', 'aviso');
+    const total = itens.reduce((a, l) => a + l.qtd, 0);
+    const ok = await window.mostrarConfirmacao('Lançar <b>' + total + '</b> peça(s) no estoque de uniformes de <b>' + window._unifNfEsc(st.un) + '</b>?<br><br>Isso soma no estoque que os gestores veem e não dá para repetir com a mesma nota.', 'Lançar no estoque', 'Lançar', 'fa-shirt');
+    if (!ok) return;
+    const btn = document.getElementById('unif-salvar'); if (btn) btn.disabled = true;
+    const n = st.n;
+    const emit = typeof _nfeDecodificaEntidades === 'function' ? _nfeDecodificaEntidades(n.emitente_nome) : n.emitente_nome;
+    try {
+        const { error } = await supabaseClient.rpc('uniforme_estoque_entrada_nf', {
+            p_unidade: st.un, p_nf_ref: st.ref, p_nf_numero: String(window.nfNumFmt ? window.nfNumFmt(n.numero) : n.numero || ''), p_fornecedor: emit || '',
+            p_pedidos: st.pedidos.filter(p => p.unidade === st.un && st.marcados[p.id]).map(p => p.id), p_itens: itens, p_obs: null
+        });
+        if (error) throw error;
+    } catch (e) {
+        if (btn) btn.disabled = false;
+        const m = String((e && e.message) || e);
+        return mostrarAlerta(/uniforme_estoque_entrada_nf|schema cache|Could not find/i.test(m) ? 'Falta rodar o SQL <b>uniforme_estoque_nf.sql</b> no Supabase.' : 'Não consegui lançar: ' + window._unifNfEsc(m), 'erro');
+    }
+    document.getElementById('modal-unif-nf')?.remove();
+    mostrarAlerta('Peças lançadas no estoque de uniformes de ' + window._unifNfEsc(st.un) + '.', 'sucesso');
+    // uniforme não entra no estoque geral do Almoxarifado: marca como "não se aplica" (dá para desfazer na nota)
+    try {
+        const est = await window._nfEstadoDestinos(n);
+        if (!est.almox && !est.na.includes('almox')) { await window._nfDispensarDestino(st.id, 'almox', false); return; }
+    } catch (e2) { console.warn(e2); }
+    window.lancarNotaRecebida(st.id);
 };
 
 // Abre o "Registrar Lançamento" do centro de custo já preenchido pelo XML e com o PDF da nota anexado.
