@@ -131256,63 +131256,152 @@ window.abrirAlertasPonto = async function() {
     if (antigo) antigo.remove();
     document.body.insertAdjacentHTML('beforeend',
         '<div id="modal-alertas-ponto" style="position: fixed; inset: 0; background: rgba(0,0,0,0.85); z-index: 106600; display: flex; align-items: center; justify-content: center; padding: 16px;">'
-        + '<div class="glass-card" style="width: 100%; max-width: 920px; max-height: 88vh; overflow-y: auto; padding: 20px; position: relative;">'
+        + '<div class="glass-card" style="width: 100%; max-width: 980px; max-height: 90vh; overflow-y: auto; padding: 20px; position: relative;">'
         + '<button onclick="document.getElementById(\'modal-alertas-ponto\').remove()" style="position:absolute; top:12px; right:16px; background:none; border:none; color:#fff; font-size:1.6rem; cursor:pointer;">&times;</button>'
-        + '<h3 style="margin:0 0 4px; color:#ff9800;"><i class="fa-solid fa-triangle-exclamation"></i> Alertas de ponto</h3>'
-        + '<p style="font-size:0.82rem; color:var(--cor-texto-secundario); margin:0 0 14px;">Últimos 30 dias. O ponto de quem aparece aqui foi registrado normalmente — a lista serve pra você conferir.</p>'
+        + '<h3 style="margin:0 0 4px; color:#ff9800; font-size:1.25rem; display:flex; align-items:center; gap:10px;"><i class="fa-solid fa-triangle-exclamation"></i> Alertas de ponto</h3>'
+        + '<p style="font-size:0.82rem; color:var(--cor-texto-secundario); margin:0 0 12px;">O ponto de quem aparece aqui foi registrado normalmente — a lista serve pra você conferir.</p>'
+        + '<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 12px;"><label style="font-size:0.78rem; font-weight:700; color:var(--cor-texto-secundario);">PERÍODO</label>'
+        + '<select id="alertas-ponto-periodo" style="padding:8px 12px; border-radius:10px; border:1px solid var(--cor-borda); background:rgba(255,255,255,.06); color:var(--cor-texto-principal); font-family:inherit; font-size:0.85rem;" onchange="window.__alertasPonto.setPeriodo(this.value)"></select></div>'
+        + '<div id="alertas-ponto-chips" style="display:flex; gap:8px; flex-wrap:wrap; margin:0 0 14px;"></div>'
         + '<div id="conteudo-alertas-ponto"><p style="text-align:center; padding:20px;"><i class="fa-solid fa-circle-notch fa-spin"></i></p></div>'
         + '</div></div>');
     const alvo = document.getElementById('conteudo-alertas-ponto');
 
-    try {
-        const desde = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-        const [rBat, rTent] = await Promise.all([
-            supabaseClient.from('ponto_batidas').select('nsr, colaborador_id, unidade, tipo, data_hora, distancia_m, fora_do_raio, foto_url, alerta, origem').not('alerta', 'is', null).gte('data_hora', desde).order('data_hora', { ascending: false }).limit(300),
-            supabaseClient.from('ponto_tentativas_quiosque').select('id, unidade, data_hora, foto_url, motivo').gte('data_hora', desde).order('data_hora', { ascending: false }).limit(200)
-        ]);
-        if (rBat.error) throw rBat.error;
-        if (rTent.error) throw rTent.error;
-        const batidas = rBat.data || [];
-        const tentativas = rTent.data || [];
-
-        const ids = Array.from(new Set(batidas.map(function(b) { return b.colaborador_id; }).filter(Boolean)));
-        const nomes = {};
-        if (ids.length) {
-            const { data: perf } = await supabaseClient.from('perfis').select('id, nome').in('id', ids);
-            (perf || []).forEach(function(pf) { nomes[pf.id] = pf.nome; });
+    // PERÍODO: por padrão mostra só o MÊS ATUAL (fuso de São Paulo, sem horário de verão). Dá pra trocar pra meses
+    // anteriores ou janelas móveis. FILTRO: ver tudo, só as batidas sinalizadas ou só o rosto não reconhecido.
+    const MESES = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+    const hojeSP = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date()).split('-').map(Number);
+    const chaveMes = function(a, m) { return a + '-' + String(m).padStart(2, '0'); };
+    const estado = { periodo: chaveMes(hojeSP[0], hojeSP[1]), filtro: 'todos', batidas: [], tentativas: [], limite: false };
+    const opcoes = [];
+    for (let k = 0; k < 12; k++) {
+        let m = hojeSP[1] - k, a = hojeSP[0];
+        while (m < 1) { m += 12; a--; }
+        opcoes.push('<option value="' + chaveMes(a, m) + '">' + MESES[m - 1] + ' de ' + a + (k === 0 ? ' (mês atual)' : '') + '</option>');
+    }
+    opcoes.push('<option value="ult30">Últimos 30 dias</option>', '<option value="ult90">Últimos 90 dias</option>');
+    document.getElementById('alertas-ponto-periodo').innerHTML = opcoes.join('');
+    const faixa = function(per) {
+        if (per === 'ult30' || per === 'ult90') {
+            const dias = per === 'ult30' ? 30 : 90;
+            return { desde: new Date(Date.now() - dias * 86400000).toISOString(), ate: new Date(Date.now() + 86400000).toISOString() };
         }
+        const pa = per.split('-').map(Number);
+        let a2 = pa[0], m2 = pa[1] + 1;
+        if (m2 > 12) { m2 = 1; a2++; }
+        return { desde: per + '-01T00:00:00-03:00', ate: chaveMes(a2, m2) + '-01T00:00:00-03:00' };
+    };
+
+    const renderizar = function() {
+        const batidas = estado.batidas, tentativas = estado.tentativas;
+        const nomes = estado.nomes || {};
+        const chip = function(id, rot, qtd, icone, cor) {
+            const ativo = estado.filtro === id;
+            return '<button type="button" onclick="window.__alertasPonto.setFiltro(\'' + id + '\')" style="flex:1 1 180px; min-width:160px; text-align:left; padding:12px 14px; border-radius:14px; cursor:pointer; font-family:inherit; color:var(--cor-texto-principal); display:flex; align-items:center; gap:12px; border:1px solid ' + (ativo ? cor : 'var(--cor-borda)') + '; background:' + (ativo ? cor + '26' : 'rgba(148,163,184,.07)') + '; box-shadow:' + (ativo ? '0 0 0 1px ' + cor + ' inset' : 'none') + ';">'
+                + '<span style="width:38px; height:38px; border-radius:11px; display:flex; align-items:center; justify-content:center; background:' + cor + '26; color:' + cor + '; font-size:1.05rem;"><i class="fa-solid ' + icone + '"></i></span>'
+                + '<span><span style="display:block; font-size:1.35rem; font-weight:800; line-height:1.1;">' + qtd + '</span><span style="display:block; font-size:0.74rem; color:var(--cor-texto-secundario); margin-top:2px;">' + rot + '</span></span></button>';
+        };
+        document.getElementById('alertas-ponto-chips').innerHTML = chip('todos', 'Tudo no período', batidas.length + tentativas.length, 'fa-layer-group', '#7e57c2') + chip('batidas', 'Batidas sinalizadas', batidas.length, 'fa-triangle-exclamation', '#ff9800') + chip('tentativas', 'Quiosque: rosto não reconhecido', tentativas.length, 'fa-user-slash', '#ef5350');
+        const mostrarBat = estado.filtro !== 'tentativas', mostrarTent = estado.filtro !== 'batidas';
 
         const botaoFoto = function(url, rot, dh) {
-            return url ? '<button type="button" class="btn-secondary" style="padding:3px 10px; font-size:0.72rem; border-color:#ffb300; color:#ffb300;" onclick="window.abrirFotoPontoModal(\'' + String(url).replace(/'/g, "\\'") + '\', \'' + esc(rot) + '\', \'' + esc(dh) + '\')"><i class="fa-solid fa-camera"></i> Foto</button>' : '';
+            return url ? '<button type="button" onclick="window.abrirFotoPontoModal(\'' + String(url).replace(/'/g, "\\'") + '\', \'' + esc(rot) + '\', \'' + esc(dh) + '\')" style="padding:7px 13px; border-radius:9px; font-size:0.76rem; font-weight:700; cursor:pointer; font-family:inherit; border:1px solid #ffb300; background:rgba(255,179,0,.12); color:#ffb300; white-space:nowrap;"><i class="fa-solid fa-camera"></i> Ver foto</button>' : '';
         };
-        const badge = function(txt) { return '<span class="badge" style="background:rgba(255,152,0,0.15); color:#ff9800; border:1px solid #ff9800; font-size:0.68rem; padding:2px 8px; border-radius:10px; margin:1px 3px 1px 0; display:inline-block;">' + esc(txt) + '</span>'; };
+        const CRITICO = ['localizacao_falsa', 'rosto_nao_reconhecido'], INFO = ['batida_extra', 'envio_atrasado'];
+        const badge = function(cod, txt) {
+            const cor = CRITICO.indexOf(cod) >= 0 ? '#ef5350' : (INFO.indexOf(cod) >= 0 ? '#42a5f5' : '#ff9800');
+            return '<span style="background:' + cor + '22; color:' + cor + '; border:1px solid ' + cor + '66; font-size:0.72rem; font-weight:700; padding:3px 10px; border-radius:20px; margin:2px 5px 2px 0; display:inline-block;">' + esc(txt) + '</span>';
+        };
+        const ICONE_TIPO = { entrada: 'fa-right-to-bracket', saida: 'fa-right-from-bracket', ida_refeicao: 'fa-utensils', volta_refeicao: 'fa-utensils', extra: 'fa-plus' };
+        const iniciais = function(n) { const p = String(n || '?').trim().split(/\s+/); return ((p[0] || '?')[0] + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase(); };
+        const diaDe = function(iso) { return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(iso)); };
+        const horaDe = function(iso) { return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)); };
+        const agrupar = function(lista, montar) {
+            let out = '', diaAtual = '';
+            lista.forEach(function(x) {
+                const d = diaDe(x.data_hora);
+                if (d !== diaAtual) { diaAtual = d; out += '<div style="margin:16px 0 8px; font-size:0.74rem; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--cor-texto-secundario);">' + esc(d) + '</div>'; }
+                out += montar(x);
+            });
+            return out;
+        };
+        const cartao = 'display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:12px 14px; margin-bottom:8px; border-radius:14px; border:1px solid var(--cor-borda); background:rgba(148,163,184,.07);';
+        const titulo = function(t, qtd, cor, icone) { return '<h4 style="margin:6px 0 4px; display:flex; align-items:center; gap:8px;"><i class="fa-solid ' + icone + '" style="color:' + cor + ';"></i> ' + t + ' <span style="font-size:0.8rem; color:var(--cor-texto-secundario); font-weight:600;">(' + qtd + ')</span></h4>'; };
 
-        let html = '<h4 style="margin:6px 0 8px;">Batidas sinalizadas (' + batidas.length + ')</h4>';
-        if (!batidas.length) {
-            html += '<p style="color:var(--cor-texto-secundario); font-size:0.85rem;">Nenhuma batida sinalizada nos últimos 30 dias.</p>';
+        let html = estado.limite ? '<p style="font-size:0.78rem; color:#ffb74d; margin:0 0 8px;">Mostrando os 1000 registros mais recentes de cada lista neste período.</p>' : '';
+        if (mostrarBat) html += titulo('Batidas sinalizadas', batidas.length, '#ff9800', 'fa-triangle-exclamation');
+        if (!mostrarBat) {
+        } else if (!batidas.length) {
+            html += '<p style="color:var(--cor-texto-secundario); font-size:0.85rem; padding:10px 0;">Nenhuma batida sinalizada neste período.</p>';
         } else {
-            html += '<div style="overflow-x:auto;"><table class="tabela-padrao" style="width:100%; font-size:0.82rem;"><thead><tr><th style="text-align:left;">Colaborador</th><th style="text-align:left;">Unidade</th><th>Batida</th><th>Data/hora</th><th style="text-align:left;">Alerta</th><th>NSR</th><th></th></tr></thead><tbody>'
-                + batidas.map(function(b) {
-                    const alertas = String(b.alerta || '').split(',').filter(Boolean).map(function(a) { return badge(ROT_ALERTA[a] || a) + (a === 'fora_do_raio' && b.distancia_m != null ? '<span style="font-size:0.72rem; color:var(--cor-texto-secundario);">(' + esc(b.distancia_m) + ' m)</span>' : ''); }).join('');
-                    return '<tr><td>' + esc(nomes[b.colaborador_id] || 'Colaborador') + '</td><td>' + esc(b.unidade || '-') + (b.origem === 'quiosque' ? ' <span style="color:var(--cor-texto-secundario); font-size:0.7rem;">(quiosque)</span>' : '') + '</td><td style="text-align:center;">' + esc(ROT_TIPO[b.tipo] || b.tipo) + '</td><td style="text-align:center; white-space:nowrap;">' + fmt(b.data_hora) + '</td><td>' + alertas + '</td><td style="text-align:center;">' + esc(b.nsr) + '</td><td>' + botaoFoto(b.foto_url, nomes[b.colaborador_id] || 'Ponto', fmt(b.data_hora)) + '</td></tr>';
-                }).join('') + '</tbody></table></div>';
+            html += agrupar(batidas, function(b) {
+                const nome = nomes[b.colaborador_id] || 'Colaborador';
+                const alertas = String(b.alerta || '').split(',').filter(Boolean).map(function(a) { return badge(a, ROT_ALERTA[a] || a) + (a === 'fora_do_raio' && b.distancia_m != null ? '<span style="font-size:0.72rem; color:var(--cor-texto-secundario); margin-right:6px;">(' + esc(b.distancia_m) + ' m)</span>' : ''); }).join('');
+                return '<div style="' + cartao + '">'
+                    + '<div style="width:42px; height:42px; border-radius:50%; flex:0 0 auto; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:0.85rem; background:rgba(255,152,0,.18); color:#ffb74d;">' + esc(iniciais(nome)) + '</div>'
+                    + '<div style="flex:1 1 260px; min-width:220px;">'
+                    + '<div style="font-weight:700; font-size:0.92rem;">' + esc(nome) + '</div>'
+                    + '<div style="font-size:0.78rem; color:var(--cor-texto-secundario); margin-top:2px;"><i class="fa-solid fa-building" style="opacity:.7;"></i> ' + esc(b.unidade || '-') + (b.origem === 'quiosque' ? ' &middot; quiosque' : ' &middot; celular') + '</div>'
+                    + '<div style="margin-top:6px;">' + alertas + '</div></div>'
+                    + '<div style="text-align:right; flex:0 0 auto;">'
+                    + '<div style="font-size:1.05rem; font-weight:800;">' + horaDe(b.data_hora) + '</div>'
+                    + '<div style="font-size:0.76rem; color:var(--cor-texto-secundario);"><i class="fa-solid ' + (ICONE_TIPO[b.tipo] || 'fa-clock') + '"></i> ' + esc(ROT_TIPO[b.tipo] || b.tipo) + '</div>'
+                    + '<div style="font-size:0.7rem; color:var(--cor-texto-secundario); margin-top:2px;">NSR ' + esc(b.nsr) + '</div></div>'
+                    + '<div style="flex:0 0 auto;">' + botaoFoto(b.foto_url, nome, fmt(b.data_hora)) + '</div></div>';
+            });
         }
 
-        html += '<h4 style="margin:20px 0 8px;">Quiosque: rosto não reconhecido (' + tentativas.length + ')</h4>';
-        if (!tentativas.length) {
-            html += '<p style="color:var(--cor-texto-secundario); font-size:0.85rem;">Nenhuma tentativa sem reconhecimento nos últimos 30 dias.</p>';
+        if (mostrarTent) html += '<div style="margin-top:' + (mostrarBat ? '22' : '4') + 'px;">' + titulo('Quiosque: rosto não reconhecido', tentativas.length, '#ef5350', 'fa-user-slash') + '</div>';
+        if (!mostrarTent) {
+        } else if (!tentativas.length) {
+            html += '<p style="color:var(--cor-texto-secundario); font-size:0.85rem; padding:10px 0;">Nenhuma tentativa sem reconhecimento neste período.</p>';
         } else {
-            html += '<p style="font-size:0.78rem; color:var(--cor-texto-secundario); margin:0 0 6px;">Sem nome, porque o rosto não foi reconhecido. O quiosque pediu pra pessoa justificar o dia.</p>'
-                + '<div style="overflow-x:auto;"><table class="tabela-padrao" style="width:100%; font-size:0.82rem;"><thead><tr><th style="text-align:left;">Unidade</th><th>Data/hora</th><th style="text-align:left;">Motivo</th><th></th></tr></thead><tbody>'
-                + tentativas.map(function(t) {
-                    return '<tr><td>' + esc(t.unidade || '-') + '</td><td style="text-align:center; white-space:nowrap;">' + fmt(t.data_hora) + '</td><td>' + badge(ROT_ALERTA[t.motivo] || t.motivo || 'Rosto não reconhecido') + '</td><td>' + botaoFoto(t.foto_url, 'Tentativa no quiosque', fmt(t.data_hora)) + '</td></tr>';
-                }).join('') + '</tbody></table></div>';
+            html += '<p style="font-size:0.78rem; color:var(--cor-texto-secundario); margin:0 0 4px;">Sem nome, porque o rosto não foi reconhecido. O quiosque pediu pra pessoa justificar o dia.</p>'
+                + agrupar(tentativas, function(t) {
+                    return '<div style="' + cartao + '">'
+                        + '<div style="width:42px; height:42px; border-radius:50%; flex:0 0 auto; display:flex; align-items:center; justify-content:center; background:rgba(239,83,80,.18); color:#ef5350;"><i class="fa-solid fa-user-slash"></i></div>'
+                        + '<div style="flex:1 1 240px; min-width:200px;"><div style="font-weight:700; font-size:0.92rem;">Pessoa não identificada</div>'
+                        + '<div style="font-size:0.78rem; color:var(--cor-texto-secundario); margin-top:2px;"><i class="fa-solid fa-building" style="opacity:.7;"></i> ' + esc(t.unidade || '-') + ' &middot; quiosque</div>'
+                        + '<div style="margin-top:6px;">' + badge('rosto_nao_reconhecido', ROT_ALERTA[t.motivo] || t.motivo || 'Rosto não reconhecido') + '</div></div>'
+                        + '<div style="text-align:right; flex:0 0 auto; font-size:1.05rem; font-weight:800;">' + horaDe(t.data_hora) + '</div>'
+                        + '<div style="flex:0 0 auto;">' + botaoFoto(t.foto_url, 'Tentativa no quiosque', fmt(t.data_hora)) + '</div></div>';
+                });
         }
         alvo.innerHTML = html;
-    } catch (e) {
-        alvo.innerHTML = '<p style="color:var(--cor-perigo); padding:16px;">Não consegui carregar os alertas agora' + (e && e.message ? ': ' + esc(e.message) : '') + '. Só o perfil Admin tem acesso a essa lista.</p>';
-    }
+    };
+
+    const carregar = async function() {
+        alvo.innerHTML = '<p style="text-align:center; padding:20px;"><i class="fa-solid fa-circle-notch fa-spin"></i></p>';
+        try {
+            const f = faixa(estado.periodo);
+            const [rBat, rTent] = await Promise.all([
+                supabaseClient.from('ponto_batidas').select('nsr, colaborador_id, unidade, tipo, data_hora, distancia_m, fora_do_raio, foto_url, alerta, origem').not('alerta', 'is', null).gte('data_hora', f.desde).lt('data_hora', f.ate).order('data_hora', { ascending: false }).limit(1000),
+                supabaseClient.from('ponto_tentativas_quiosque').select('id, unidade, data_hora, foto_url, motivo').gte('data_hora', f.desde).lt('data_hora', f.ate).order('data_hora', { ascending: false }).limit(1000)
+            ]);
+            if (rBat.error) throw rBat.error;
+            if (rTent.error) throw rTent.error;
+            estado.batidas = rBat.data || [];
+            estado.tentativas = rTent.data || [];
+            estado.limite = estado.batidas.length >= 1000 || estado.tentativas.length >= 1000;
+            const ids = Array.from(new Set(estado.batidas.map(function(b) { return b.colaborador_id; }).filter(Boolean)));
+            const nomes = {};
+            for (let k = 0; k < ids.length; k += 150) {
+                const { data: perf } = await supabaseClient.from('perfis').select('id, nome').in('id', ids.slice(k, k + 150));
+                (perf || []).forEach(function(pf) { nomes[pf.id] = pf.nome; });
+            }
+            estado.nomes = nomes;
+            renderizar();
+        } catch (e) {
+            alvo.innerHTML = '<p style="color:var(--cor-perigo); padding:16px;">Não consegui carregar os alertas agora' + (e && e.message ? ': ' + esc(e.message) : '') + '. Só o perfil Admin tem acesso a essa lista.</p>';
+        }
+    };
+    window.__alertasPonto = {
+        setPeriodo: function(v) { estado.periodo = v; carregar(); },
+        setFiltro: function(v) { estado.filtro = v; renderizar(); }
+    };
+    carregar();
 };
+
 
 window.abrirArquivosFiscaisPonto = async function() {
     const esc = function(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); };
