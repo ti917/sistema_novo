@@ -11548,6 +11548,14 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
             <button type="button" class="sa-ferr" style="--c:#ff9800;" onclick="abrirModalDesbloqueioAvaliacoes()"><i class="fa-solid fa-unlock-keyhole"></i><span>Liberar Avaliações</span></button>
             <button type="button" class="sa-ferr" style="--c:#9c27b0;" onclick="abrirModalDesbloqueioContratoAso()"><i class="fa-solid fa-unlock-keyhole"></i><span>Liberar Contratos e ASO</span></button>
         </div>
+        <div id="sa-bloco-cobrancas" style="margin-top: 18px; padding: 14px 16px; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;">
+            <div style="font-weight: bold; margin-bottom: 6px;"><i class="fa-solid fa-bell"></i> Cobranças do painel do RH</div>
+            <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
+                <input type="checkbox" id="sa-chk-cobranca-aso-dem" checked onchange="window.salvarCobrancaAsoDemissional(this.checked)">
+                <span><b>Cobrar ASO Demissional</b> (tarja azul do topo e quadro "Precisa de você") &mdash; vale para todos os Admins</span>
+            </label>
+            <p class="sa-ajuda" style="margin: 8px 0 0 0;">Desligado: some da tarja e do painel. A aba Controle de ASO continua listando as pendências e nada é apagado.</p>
+        </div>
     </section>
 
     <section class="sa-card sa-oculto" data-sa-painel="admins">
@@ -79187,6 +79195,7 @@ window.renderizarPendenciasDashboard = function() {
 };
 
 window.carregarDashboardInicio = async function() {
+    await window.carregarCobrancaAsoDemissional();
     const dataAtual = new Date();
     const anoAtual = dataAtual.getFullYear();
     const mesAtual = dataAtual.getMonth() + 1;
@@ -86366,6 +86375,11 @@ window.abrirAbaSuperAdmin = async function() {
         ['sa-bloco-ferramentas','sa-titulo-ferramentas','sa-texto-ferramentas','sa-bloco-criar-empresa'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = glob ? '' : 'none'; });
         { const cardF = document.getElementById('sa-bloco-ferramentas'); const sec = cardF && cardF.closest('section'); if (sec) sec.style.display = glob ? '' : 'none'; }
         await Promise.all([window.carregarEmpresasSemConsultaCpf(), window.carregarSuperAdminsExtras()]);
+        if (glob) {
+            await window.carregarCobrancaAsoDemissional(true);
+            const chkCob = document.getElementById('sa-chk-cobranca-aso-dem');
+            if (chkCob) chkCob.checked = window._cobrancaAsoDem.ligada;
+        }
         if (typeof listarEmpresasEntidade === 'function') await listarEmpresasEntidade();
         await window.renderListaSuperAdmins();
     } catch (e) { console.error('abrirAbaSuperAdmin:', e); }
@@ -113331,8 +113345,48 @@ window.checarTravaContrato = async function(foiCliqueManual = false) {
 // só cobra rescisões com último dia a partir de 01/10/2026 (as mais antigas não entram,
 // pra não virar uma pilha de pendências). Em processo de rescisão sem data ainda = cobra.
 window.ASO_DEMISSIONAL_COBRAR_A_PARTIR_DE = '2026-10-01';
+// 👇 CHAVE DO SUPER ADMIN: liga/desliga a COBRANÇA do ASO Demissional (tarja do topo do Admin e
+// quadro "Precisa de você" do painel) para todos os Admins. Guardada em config_sistema, chave
+// "cobranca_aso_demissional" ('off' = desligada; sem registro = ligada, como sempre foi).
+// Só mexe na cobrança: a lista da aba Controle de ASO continua mostrando as pendências.
+window._cobrancaAsoDem = window._cobrancaAsoDem || { ligada: true, ts: 0 };
+window.carregarCobrancaAsoDemissional = async function(forcar) {
+    const c = window._cobrancaAsoDem;
+    if (!forcar && (Date.now() - c.ts) < 60000) return c.ligada;
+    try {
+        const { data, error } = await supabaseClient.from('config_sistema').select('valor').eq('chave', 'cobranca_aso_demissional').maybeSingle();
+        if (!error) {
+            c.ligada = !(data && String(data.valor || '').trim().toLowerCase() === 'off');
+            c.ts = Date.now();
+        }
+    } catch (e) { /* mantém o último valor conhecido */ }
+    return c.ligada;
+};
+window.salvarCobrancaAsoDemissional = async function(ligada) {
+    const chk = document.getElementById('sa-chk-cobranca-aso-dem');
+    try {
+        if (typeof window.souSuperAdmin !== 'function' || !window.souSuperAdmin()) throw new Error('Só o Super Admin pode mudar isso.');
+        const valor = ligada ? 'on' : 'off';
+        const { data: row, error: eSel } = await supabaseClient.from('config_sistema').select('id').eq('chave', 'cobranca_aso_demissional').maybeSingle();
+        if (eSel) throw eSel;
+        let resp;
+        if (row) resp = await supabaseClient.from('config_sistema').update({ valor: valor }).eq('id', row.id).select('id');
+        else resp = await supabaseClient.from('config_sistema').insert([{ chave: 'cobranca_aso_demissional', valor: valor }]).select('id');
+        if (resp.error) throw resp.error;
+        if (!resp.data || resp.data.length === 0) throw new Error('O banco não aceitou salvar (sem permissão).');
+        await window.carregarCobrancaAsoDemissional(true);
+        if (typeof window.checarAvisoAsoPendenteAdmin === 'function') window.checarAvisoAsoPendenteAdmin();
+        if (typeof window.carregarDashboardInicio === 'function') window.carregarDashboardInicio();
+        if (typeof mostrarAlerta === 'function') mostrarAlerta(ligada ? 'Cobrança do ASO Demissional LIGADA para todos os Admins.' : 'Cobrança do ASO Demissional DESLIGADA para todos os Admins.', 'sucesso');
+    } catch (e) {
+        if (chk) chk.checked = !ligada;
+        if (typeof mostrarAlerta === 'function') mostrarAlerta('Não consegui salvar: ' + (e.message || e), 'erro');
+    }
+};
+
 window.asoDemissionalPendenteCobrar = function(c) {
     if (!c) return false;
+    if (window._cobrancaAsoDem && window._cobrancaAsoDem.ligada === false) return false;
     const emProcesso = c.status_aprovacao === 'Rescisão Pendente' || c.status_aprovacao === 'Aguardando Assinatura';
     if (!(c.status === 'Desligado' || emProcesso)) return false;
     const adm = c.dados_admissao || {};
@@ -113351,6 +113405,7 @@ window.asoDemissionalPendenteCobrar = function(c) {
 
 window.checarAvisoAsoPendenteAdmin = async function() {
     if (!usuarioAtual || usuarioAtual.perfil !== 'Admin') return;
+    await window.carregarCobrancaAsoDemissional();
 
     // 👇 CORREÇÃO: o Controle de ASO trata como pendente tanto quem já está
     // "Ativo" (badge ATIVO — ASO PENDENTE) quanto quem ainda está "Aguardando
