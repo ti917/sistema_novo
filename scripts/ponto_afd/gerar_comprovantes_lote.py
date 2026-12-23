@@ -64,6 +64,8 @@ def processar(sb, emp, inpi, assinador, limite, simular, agora=None):
     hashes = afd.hash_cadeia(batidas, perfis)
     feitos = {int(x["nsr"]) for x in sb.select("ponto_comprovantes", "select=nsr")}
     postos = afd.carregar_postos(sb)
+    emp_un = comp.carregar_empresas_unidades(sb)   # unidade -> empresa (para escolher a logo)
+    logos = comp.Logos(sb)
     novos = [b for b in batidas if int(b["nsr"]) not in feitos
              and afd.parse_ts(b["criado_em"]).astimezone(dt.timezone.utc) <= agora - IDADE_MIN]
     gerados = 0
@@ -72,7 +74,9 @@ def processar(sb, emp, inpi, assinador, limite, simular, agora=None):
         colab = perfis.get(b["colaborador_id"]) or {}
         with tempfile.TemporaryDirectory() as t:
             caminho = os.path.join(t, "c.pdf")
-            comp.montar_pdf(caminho, b, colab, emp, inpi, hashes[nsr], postos, assinado=assinador is not None)
+            empresa_un = emp_un.get(comp._norm(b.get("unidade"))) or ""
+            comp.montar_pdf(caminho, b, colab, emp, inpi, hashes[nsr], postos, assinado=assinador is not None,
+                            logo=logos.para(empresa_un), empresa_nome=empresa_un)
             dados = open(caminho, "rb").read()
         assinado = False
         if assinador is not None:
