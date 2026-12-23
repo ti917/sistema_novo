@@ -98,8 +98,10 @@ begin
         if not found then raise exception 'Pedido de uniforme não encontrado.'; end if;
         if r.unidade is distinct from p_unidade then raise exception 'Um dos pedidos escolhidos é de outra unidade.'; end if;
         if r.status <> 'aprovado' then raise exception 'Um dos pedidos escolhidos não está aprovado (ou já foi entregue).'; end if;
-        if r.recebimento is not null and v_corte is not null
-           and coalesce(nullif(r.recebimento->>'em', '')::timestamptz, v_corte) < v_corte then
+        -- qualquer recebimento do gestor feito ANTES da mudança (inclusive parcial) já somou no estoque
+        if v_corte is not null and exists (
+               select 1 from jsonb_array_elements(coalesce(r.recebimentos, '[]'::jsonb)) e
+                where coalesce(nullif(e->>'em', '')::timestamptz, v_corte) < v_corte) then
             raise exception 'Um dos pedidos já entrou no estoque pelo recebimento do gestor (antes desta mudança). Não lance de novo.';
         end if;
     end loop;
