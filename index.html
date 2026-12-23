@@ -11528,6 +11528,7 @@ body.sem-perm-resc .resc-perm-alterar { display: none !important; }
                     <tr>
                         <th style="text-align: left;">Empresa</th>
                         <th>CNPJ</th>
+                        <th>Contabilidade</th>
                         <th>Consulta CPF</th>
                         <th>Empresa ativa</th>
                     </tr>
@@ -48984,6 +48985,14 @@ if (aus.sigla === 'LDM' || aus.sigla === 'LDP' || aus.sigla === 'LG') { // 🟢 
     mensagemDiasExtra = `Total: ${totalDias} dia(s) de licença concedida.`;
 }
 
+        // Empresa do colaborador (decide para qual contabilidade o e-mail vai)
+        let empresaAus = aus.empresa || '';
+        if (!empresaAus && aus.colaborador_id) {
+            try {
+                const { data: pe } = await supabaseClient.from('perfis').select('empresa, dados_admissao').eq('id', aus.colaborador_id).maybeSingle();
+                empresaAus = (pe && (pe.empresa || (pe.dados_admissao && pe.dados_admissao.empresa))) || '';
+            } catch (eEmp) { console.warn('empresa da ausência:', eEmp); }
+        }
         const payloadEmail = {
             nome_colaborador: aus.nome,
             unidade: aus.unidade,
@@ -48992,7 +49001,8 @@ if (aus.sigla === 'LDM' || aus.sigla === 'LDP' || aus.sigla === 'LG') { // 🟢 
             data_ocorrencia: formatarDataBR(aus.data_inicio),
             data_fim: formatarDataBR(aus.data_fim),
             mensagem_dias: mensagemDiasExtra,
-            link_anexo: aus.documento || 'Sem anexo'
+            link_anexo: aus.documento || 'Sem anexo',
+            empresa: empresaAus
         };
 
         console.log("3. Payload montado! Chamando a Edge Function 'enviar-email-ausencia'...", payloadEmail);
@@ -49002,8 +49012,10 @@ if (aus.sigla === 'LDM' || aus.sigla === 'LDP' || aus.sigla === 'LG') { // 🟢 
             body: payloadEmail
         });
 
-        if (fnError) {
-            console.error("4. ERRO na Edge Function:", fnError);
+        if (fnError || (data && data.error)) {
+            console.error("4. ERRO na Edge Function:", fnError || data);
+            const m = await window.msgErroFuncao(fnError, data);
+            mostrarAlerta('A ausência foi aprovada, mas o <b>e-mail para a contabilidade NÃO foi enviado</b>: ' + String(m).replace(/[<>]/g, '') + '<br><br>Avise a contabilidade manualmente.', 'erro');
         } else {
             console.log("4. SUCESSO! A Edge Function respondeu:", data);
         }
@@ -58414,7 +58426,7 @@ window.renderizarGridSemanalAplicAlt = function(escalaAtual = {}) {
                     // ficava mostrando a unidade errada (a de origem) no campo "Unidade
                     // Alvo", mesmo quando o histórico de mudanças logo abaixo já mostrava
                     // o "De/Para" certo.
-                    await window.dispararEmailAlteracaoAprovada(idChamado, colab.nome, unidade, dataVigencia, mudancasRealizadas);
+                    await window.dispararEmailAlteracaoAprovada(idChamado, colab.nome, unidade, dataVigencia, mudancasRealizadas, colab.empresa || (colab.dados_admissao && colab.dados_admissao.empresa) || '');
                 }
             }
 
@@ -58586,7 +58598,7 @@ window.mesclarComColaboradoresEmTransicao = function(listaBase, listaTransicao) 
 // =========================================================
 // 📧 FUNÇÃO PARA DISPARAR O E-MAIL DA ALTERAÇÃO (EDGE FUNCTION EXCLUSIVA)
 // =========================================================
-window.dispararEmailAlteracaoAprovada = async function(idChamado, nomeColab, unidade, dataVigencia, mudancasArray) {
+window.dispararEmailAlteracaoAprovada = async function(idChamado, nomeColab, unidade, dataVigencia, mudancasArray, empresa) {
     try {
         console.log("Iniciando disparo de e-mail de alteração cadastral...");
 
@@ -58601,7 +58613,8 @@ window.dispararEmailAlteracaoAprovada = async function(idChamado, nomeColab, uni
             nome_colaborador: nomeColab,
             unidade: unidade,
             data_vigencia: dataVigenciaBr,
-            detalhes_html: `<ul>${listaMudancasHtml}</ul>`
+            detalhes_html: `<ul>${listaMudancasHtml}</ul>`,
+            empresa: empresa || ''
         };
 
         // 👇 A MÁGICA: Chama exatamente a nova Edge Function que você nomeou! 👇
@@ -58609,13 +58622,16 @@ window.dispararEmailAlteracaoAprovada = async function(idChamado, nomeColab, uni
             body: payloadEmail
         });
 
-        if (error) {
-            console.error("ERRO na Edge Function de E-mail:", error);
+        if (error || (data && data.error)) {
+            console.error("ERRO na Edge Function de E-mail:", error || data);
+            const m = await window.msgErroFuncao(error, data);
+            mostrarAlerta('A alteração foi aplicada, mas o <b>e-mail para a contabilidade NÃO foi enviado</b>: ' + String(m).replace(/[<>]/g, '') + '<br><br>Avise a contabilidade manualmente.', 'erro');
         } else {
             console.log("SUCESSO! E-mail de alteração cadastral enviado.");
         }
     } catch (e) {
         console.error("ERRO FATAL no código do e-mail de alteração:", e);
+        mostrarAlerta('A alteração foi aplicada, mas o <b>e-mail para a contabilidade NÃO foi enviado</b>. Avise a contabilidade manualmente.', 'erro');
     }
 };
 
@@ -75787,7 +75803,91 @@ document.body.addEventListener('submit', (e) => {
     }
 }, true);
 
+
+// =========================================================================
+// 📧 E-MAIL DA CONTABILIDADE POR EMPRESA (config_sistema > 'empresas_email_contabilidade')
+// { "NOME DA EMPRESA": { emails: "a@x.com, b@y.com", nome: "Contabilidade X", rh_emails: "rh@empresa.com" }, "__padrao__": {...} }
+// Nada fixo no código: quem manda é este cadastro (Super Admin > Empresas > Contabilidade).
+// As Edge Functions (alteração cadastral, atestado/licença e CAT) leem o mesmo cadastro.
+// =========================================================================
+window.contabilidadeEmpresas = window.contabilidadeEmpresas || {};
+window.carregarContabilidadeEmpresas = async function() {
+    try {
+        const { data } = await supabaseClient.from('config_sistema').select('valor').eq('chave', 'empresas_email_contabilidade').maybeSingle();
+        window.contabilidadeEmpresas = (data && data.valor) ? (typeof data.valor === 'string' ? JSON.parse(data.valor) : data.valor) : {};
+    } catch (e) { console.warn('contabilidade por empresa:', e); }
+    return window.contabilidadeEmpresas;
+};
+window.contabilidadeDaEmpresa = function(nomeEmpresa) {
+    const norm = n => String(window.chaveNormalizada(n) || '').toUpperCase();
+    const chave = Object.keys(window.contabilidadeEmpresas || {}).find(n => norm(n) === norm(nomeEmpresa));
+    const c = chave ? window.contabilidadeEmpresas[chave] : null;
+    const emails = c && String(c.emails || '').trim();
+    if (emails) return { emails: emails, nome: String(c.nome || '').trim() || 'Contabilidade', rh: String(c.rh_emails || '').trim() };
+    return { emails: '', nome: '', rh: '' };
+};
+// Texto do erro de uma Edge Function (o supabase-js esconde a mensagem real dentro de error.context)
+window.msgErroFuncao = async function(error, data) {
+    let msg = (error && error.message) || (data && data.error) || 'falha no envio';
+    try { if (error && error.context && error.context.json) { const j = await error.context.json(); if (j && j.error) msg = j.error; } } catch (e) {}
+    return msg;
+};
+window.abrirContabilidadeEmpresa = async function(nomeEmpresa) {
+    if (!window.souSuperAdmin || !window.souSuperAdmin()) return mostrarAlerta('Só o Super Admin altera a contabilidade da empresa.', 'erro');
+    await window.carregarContabilidadeEmpresas();
+    const c = window.contabilidadeDaEmpresa(nomeEmpresa);
+    const antigo = document.getElementById('modal-contab-empresa'); if (antigo) antigo.remove();
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    document.body.insertAdjacentHTML('beforeend', `
+    <div id="modal-contab-empresa" class="modal-overlay" style="z-index: 100000;">
+        <div class="modal-content" style="max-width: 520px;">
+            <h3 style="margin-top:0;"><i class="fa-solid fa-envelope-open-text"></i> Contabilidade de ${esc(nomeEmpresa)}</h3>
+            <p style="color: var(--cor-texto-secundario); font-size: 0.85rem; line-height: 1.5;">Para onde vão os e-mails de <b>alteração cadastral</b>, <b>atestados/licenças</b> e <b>CAT</b> dos colaboradores desta empresa.</p>
+            <label style="display:block; margin-top: 12px; font-weight: 600;">Nome da contabilidade</label>
+            <input type="text" id="contab-nome" class="modern-input" style="width:100%;" placeholder="Nome da contabilidade" value="${esc(c.nome)}">
+            <label style="display:block; margin-top: 12px; font-weight: 600;">E-mail(s) <small>(vários: separe por vírgula)</small></label>
+            <input type="text" id="contab-emails" class="modern-input" style="width:100%;" placeholder="contabilidade@empresa.com.br" value="${esc(c.emails)}">
+            <label style="display:block; margin-top: 12px; font-weight: 600;">E-mail(s) do RH da empresa <small>(opcional: aparece no e-mail como destino do termo aditivo)</small></label>
+            <input type="text" id="contab-rh" class="modern-input" style="width:100%;" placeholder="rh@empresa.com.br" value="${esc(c.rh)}">
+            <div style="display:flex; justify-content: space-between; gap: 10px; margin-top: 20px;">
+                <button type="button" class="btn-secondary" onclick="document.getElementById('modal-contab-empresa').remove()">Cancelar</button>
+                <button type="button" class="btn-primary" id="btn-contab-salvar" onclick="window.salvarContabilidadeEmpresa(decodeURIComponent('${encodeURIComponent(nomeEmpresa)}'))">Salvar</button>
+            </div>
+        </div>
+    </div>`);
+};
+window.salvarContabilidadeEmpresa = async function(nomeEmpresa) {
+    if (!window.souSuperAdmin || !window.souSuperAdmin()) return;
+    const nome = (document.getElementById('contab-nome').value || '').trim();
+    const lista = (document.getElementById('contab-emails').value || '').split(/[;,\s]+/).map(x => x.trim()).filter(Boolean);
+    const listaRh = (document.getElementById('contab-rh').value || '').split(/[;,\s]+/).map(x => x.trim()).filter(Boolean);
+    if (!lista.length) return mostrarAlerta('Informe pelo menos um e-mail.', 'erro');
+    const ruim = lista.concat(listaRh).find(x => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+    if (ruim) return mostrarAlerta('E-mail inválido: <b>' + ruim.replace(/[<>&]/g, '') + '</b>', 'erro');
+    const btn = document.getElementById('btn-contab-salvar'); btn.disabled = true;
+    try {
+        const { data: row, error: eLer } = await supabaseClient.from('config_sistema').select('id, valor').eq('chave', 'empresas_email_contabilidade').maybeSingle();
+        if (eLer) throw eLer;
+        let obj = {};
+        if (row && row.valor) { try { obj = (typeof row.valor === 'string' ? JSON.parse(row.valor) : row.valor) || {}; } catch (e) { obj = {}; } }
+        // remove entradas antigas da mesma empresa (grafia diferente) e grava a nova
+        Object.keys(obj).forEach(k => { if (String(window.chaveNormalizada(k)).toUpperCase() === String(window.chaveNormalizada(nomeEmpresa)).toUpperCase()) delete obj[k]; });
+        obj[nomeEmpresa] = { emails: lista.join(', '), nome: nome || 'Contabilidade', rh_emails: listaRh.join(', ') };
+        const payload = JSON.stringify(obj);
+        if (row && row.id) { const { error } = await supabaseClient.from('config_sistema').update({ valor: payload }).eq('id', row.id); if (error) throw error; }
+        else { const { error } = await supabaseClient.from('config_sistema').insert([{ chave: 'empresas_email_contabilidade', valor: payload }]); if (error) throw error; }
+        window.contabilidadeEmpresas = obj;
+        document.getElementById('modal-contab-empresa').remove();
+        mostrarAlerta('Contabilidade de <b>' + nomeEmpresa.replace(/[<>&]/g, '') + '</b> salva.', 'sucesso');
+        if (typeof listarEmpresasEntidade === 'function') listarEmpresasEntidade();
+    } catch (err) {
+        btn.disabled = false;
+        mostrarAlerta('Não consegui salvar: ' + (err.message || err), 'erro');
+    }
+};
+
         async function listarEmpresasEntidade() {
+    await window.carregarContabilidadeEmpresas();
     const tbody = document.getElementById('lista-empresas-corpo');
     const { data } = await supabaseClient.from('perfis').select('id, nome, cnpj').eq('perfil', 'Empresa').order('nome');
     
@@ -75820,6 +75920,7 @@ document.body.addEventListener('submit', (e) => {
             return `<tr>
                 <td style="text-align:left; ${apagado}"><b>${e.nome}</b>${e.fixa ? ' <small style="color: var(--cor-texto-secundario);">(empresa do sistema)</small>' : ''}</td>
                 <td style="${apagado}">${e.cnpj || '-'}</td>
+                <td style="font-size:0.78rem;">${(function(){ const c = window.contabilidadeDaEmpresa(e.nome); const t = c.emails ? `<span title="${String(c.emails).replace(/"/g, '&quot;')}">${String(c.nome).replace(/[<>&]/g, '')}</span>` : '<span style="color:#ff9800;">não cadastrada</span>'; return t + (window.souSuperAdmin && window.souSuperAdmin() ? ` <button type="button" class="btn-secondary" style="padding:3px 7px; font-size:0.72rem; margin-left:4px;" onclick="window.abrirContabilidadeEmpresa('${nomeJs}')" title="Editar contabilidade"><i class="fa-solid fa-pen"></i></button>` : ''); })()}</td>
                 <td><button type="button" class="btn-secondary" style="padding:4px 8px; font-size:0.75rem; border-color:${usa ? '#28a745' : '#ff5252'}; color:${usa ? '#28a745' : '#ff5252'};" onclick="window.alternarConsultaCpfEmpresa('${nomeJs}')" title="Clique para ${usa ? 'desligar' : 'ligar'}">${usa ? '<i class="fa-solid fa-toggle-on"></i> Ligada' : '<i class="fa-solid fa-toggle-off"></i> Desligada'}</button></td>
                 <td>${(function(){ const ativa = !(window.empresasDesativadas && window.empresasDesativadas.has(window.chaveNormalizada(e.nome))); return `<button type="button" class="btn-secondary" style="padding:4px 8px; font-size:0.75rem; border-color:${ativa ? '#28a745' : '#ff5252'}; color:${ativa ? '#28a745' : '#ff5252'};" onclick="window.alternarEmpresaAtivaPorNome('${nomeJs}')" title="Clique para ${ativa ? 'desativar' : 'reativar'}">${ativa ? '<i class="fa-solid fa-toggle-on"></i> Ativa' : '<i class="fa-solid fa-toggle-off"></i> Desativada'}</button>`; })()}</td>
             </tr>`;
@@ -122803,9 +122904,11 @@ window.acidEnviarObsa = async function(id) {
     const falta = window.acidFaltaParaObsa(f, campos, totalAnexos);
     if (falta.length) { mostrarAlerta('Antes de enviar à OBSA, falta preencher: <b>' + falta.join(', ') + '</b>.', 'erro'); return; }
     const teste = !!(document.getElementById('acid-a-teste') || {}).checked;
+    await window.carregarContabilidadeEmpresas();
+    const _ctb = window.contabilidadeDaEmpresa(f.empresa || (usuarioAtual && usuarioAtual.empresa) || '');
     const ok = await mostrarConfirmacao(
         teste ? 'Enviar um <b>teste</b> da requisição de CAT de <b>' + window.acidEsc(f.colaborador_nome) + '</b> só para o seu e-mail?'
-              : 'Enviar a requisição de CAT de <b>' + window.acidEsc(f.colaborador_nome) + '</b> para a <b>OBSA</b> (rh@obsa.com.br), com a planilha e os anexos da ficha?',
+              : 'Enviar a requisição de CAT de <b>' + window.acidEsc(f.colaborador_nome) + '</b> para a <b>' + window.acidEsc(_ctb.nome || 'contabilidade da empresa') + '</b>' + (_ctb.emails ? ' (' + window.acidEsc(_ctb.emails) + ')' : '') + ', com a planilha e os anexos da ficha?',
         teste ? 'Enviar teste' : 'Enviar à OBSA');
     if (!ok) return;
     const btn = document.getElementById('btn-acid-obsa');
@@ -137028,7 +137131,7 @@ window.exportarExcelBeneficiosExtras = async function(tipo) {
     if (!up.data || !up.data.length) throw new Error('O banco não gravou (sem permissão?).');
     var salario = Number(String(adm.salario == null ? '' : adm.salario).replace(',', '.')) || 0;
     if (!salario) { try { var cfg = (typeof tabelaSalariosGlobais !== 'undefined' ? tabelaSalariosGlobais : []).find(function(s){ return s.empresa === rs.data.empresa && s.unidade === rs.data.unidade && s.cargo === adm.cargo; }); if (cfg) salario = Number(cfg.valor) || 0; } catch (e) {} }
-    return { tipoAntes: tipoAntes, escalaAntes: escalaAntes, escalaFinal: escalaFinal, salario: salario, jorNovo: jor, unidade: rs.data.unidade, nome: rs.data.nome };
+    return { tipoAntes: tipoAntes, escalaAntes: escalaAntes, escalaFinal: escalaFinal, salario: salario, jorNovo: jor, unidade: rs.data.unidade, empresa: rs.data.empresa, nome: rs.data.nome };
   }
   // Quem já está no turno novo na vigência: NÃO grava nada, só monta os dados do e-mail (turno anterior x horário que vale da vigência).
   async function prepararJaNoAlvo(it, alvo, vig){
@@ -137045,7 +137148,7 @@ window.exportarExcelBeneficiosExtras = async function(tipo) {
     var escalaAntes = JSON.parse(JSON.stringify(antes.escala || {}));
     var salario = Number(String(adm.salario == null ? '' : adm.salario).replace(',', '.')) || 0;
     if (!salario) { try { var cfg = (typeof tabelaSalariosGlobais !== 'undefined' ? tabelaSalariosGlobais : []).find(function(s){ return s.empresa === rs.data.empresa && s.unidade === rs.data.unidade && s.cargo === adm.cargo; }); if (cfg) salario = Number(cfg.valor) || 0; } catch (e) {} }
-    return { jaNoAlvo: true, tipoAntes: tipoAntes, escalaAntes: escalaAntes, escalaFinal: escalaFinal, salario: salario, jorNovo: jor, unidade: rs.data.unidade, nome: rs.data.nome };
+    return { jaNoAlvo: true, tipoAntes: tipoAntes, escalaAntes: escalaAntes, escalaFinal: escalaFinal, salario: salario, jorNovo: jor, unidade: rs.data.unidade, empresa: rs.data.empresa, nome: rs.data.nome };
   }
   async function enviarEmailOBSA(it, r, alvo, vig){
     var li = [];
@@ -137062,9 +137165,9 @@ window.exportarExcelBeneficiosExtras = async function(tipo) {
       ? '<br>&nbsp;&nbsp;&nbsp;↳ <i style="' + nota + '">Horário ajustado. Grade anterior: ' + esc(gradeEmail(r.escalaAntes)) + '</i>'
       : '<br>&nbsp;&nbsp;&nbsp;↳ <i style="' + nota + '">Horário mantido: mudou somente a sigla do turno, sem alteração de horários ou folgas.</i>';
     li.push('<b>Escala/Horário:</b> ' + (it.editado || (r.jaNoAlvo && mudouTipo) ? 'Alterado para:' : 'Confirmado (sem alteração):') + '<br>' + txt);
-    var body = { nome_colaborador: r.nome, unidade: r.unidade, data_vigencia: brData(vig), detalhes_html: '<ul>' + li.map(function(x){ return '<li>' + x + '</li>'; }).join('') + '</ul>' };
+    var body = { nome_colaborador: r.nome, unidade: r.unidade, empresa: r.empresa || '', data_vigencia: brData(vig), detalhes_html: '<ul>' + li.map(function(x){ return '<li>' + x + '</li>'; }).join('') + '</ul>' };
     var resp = await supabaseClient.functions.invoke('enviar-email-alteracoesdados', { body: body });
-    return resp.error ? (resp.error.message || 'falha no envio') : null;
+    return (resp.error || (resp.data && resp.data.error)) ? await window.msgErroFuncao(resp.error, resp.data) : null;
   }
   window.LJ_revConfirmar = async function(){
     var R = LJ.rev; if (!R || R.rodando || R.terminou) return;
