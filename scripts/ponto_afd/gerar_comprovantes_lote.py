@@ -82,7 +82,9 @@ def processar(sb, emp, inpi, assinador, limite, simular, agora=None):
         if assinador is not None:
             dados = assinar_pades(dados, assinador)
             assinado = True
-        arq = "comprovantes/NSR%09d.pdf" % nsr
+        # Producao (base nova, NSR a partir de 1 — sql_extra/ponto_producao_base_nova.sql) fica em comprovantes/prod/:
+        # os PDFs de teste (NSR antigos, mesma numeracao) continuam em comprovantes/ e nao sao sobrescritos.
+        arq = "comprovantes/prod/NSR%09d.pdf" % nsr
         if not simular:
             sb.upload(arq, dados, "application/pdf")
             sb.insert("ponto_comprovantes", [{"nsr": nsr, "colaborador_id": b["colaborador_id"], "hash": hashes[nsr],
