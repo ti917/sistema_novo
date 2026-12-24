@@ -61156,7 +61156,16 @@ window.marcarNotificacaoJustificativaLida = async function(idOcorrencia) {
 // =====================================
 // MODAL BONITO PARA PEDIR MOTIVO (PROMPT CUSTOMIZADO)
 // =====================================
-window.pedirMotivoDevolucao = function(nomeColab) {
+// opcoes.horarios (lista de 'entrada'|'ida_refeicao'|'volta_refeicao'|'saida' já marcados) mostra "Quais horários continuam pendentes?";
+// nesse caso devolve { texto, campos }. Sem opcoes devolve só o texto (como sempre).
+window.pedirMotivoDevolucao = function(nomeColab, opcoes) {
+    const comHorarios = !!(opcoes && Array.isArray(opcoes.horarios));
+    const marcadosIni = comHorarios ? opcoes.horarios : [];
+    const htmlHorarios = comHorarios ? `
+                <p style="color: var(--cor-texto-secundario); font-size: 0.9rem; margin: 0 0 8px 0;">Quais horários continuam pendentes? <span style="opacity:.8;">(aparecem como PENDENTE para o colaborador, no app e no site)</span></p>
+                <div id="devol-horarios" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;">
+                    ${[['entrada','Entrada'],['ida_refeicao','Ida para Refeição'],['volta_refeicao','Volta da Refeição'],['saida','Saída']].map(h => `<label style="display:flex; align-items:center; gap:6px; padding:7px 11px; border:1px solid var(--cor-borda); border-radius:8px; cursor:pointer; font-size:0.9rem;"><input type="checkbox" class="chk-devol-hora" value="${h[0]}" ${marcadosIni.indexOf(h[0]) >= 0 ? 'checked' : ''}> ${h[1]}</label>`).join('')}
+                </div>` : '';
     return new Promise((resolve) => {
         const modalHtml = `
         <div id="modal-prompt-devolucao" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,25,51,0.95); z-index: 999999; display: flex; justify-content: center; align-items: center; padding: 20px;">
@@ -61166,6 +61175,7 @@ window.pedirMotivoDevolucao = function(nomeColab) {
                 <p style="color: var(--cor-texto-secundario); font-size: 0.95rem; margin-bottom: 15px;">
                     Qual o motivo da devolução/recusa de <b>${nomeColab}</b>?
                 </p>
+                ${htmlHorarios}
                 <textarea id="input-motivo-devolucao" placeholder="Ex: A foto está muito escura e de lado, por favor tire uma de frente em um local iluminado..." style="width: 100%; padding: 12px 15px; border-radius: 8px; border: 1px solid var(--cor-borda); background: var(--cor-fundo-input); color: #fff; min-height: 100px; resize: vertical; margin-bottom: 20px; font-size: 0.95rem;"></textarea>
                 
                 <div style="display: flex; gap: 10px;">
@@ -61197,6 +61207,11 @@ window.pedirMotivoDevolucao = function(nomeColab) {
                 input.focus();
                 return;
             }
+            if (comHorarios) {
+                const campos = Array.from(modal.querySelectorAll('.chk-devol-hora:checked')).map(c => c.value);
+                fecharModal({ texto: val, campos: campos });
+                return;
+            }
             fecharModal(val);
         };
     });
@@ -61206,8 +61221,31 @@ window.pedirMotivoDevolucao = function(nomeColab) {
 // BOTÃO: DEVOLVER JUSTIFICATIVA VIA ZAP
 // =====================================
 window.devolverJustificativa = async function(idOcorrencia, nomeColab, idColab, dataFalha) {
-    const motivoRecusa = await pedirMotivoDevolucao(nomeColab);
-    if (!motivoRecusa) return; 
+    // Horários que o RH já tinha apontado na cobrança ("Faltou bater o ponto na: Entrada, Volta da Refeição. Por favor...").
+    // Ao devolver, o texto digitado NÃO pode apagar isso: o app e o site mostram PENDENTE e já marcam esses horários
+    // lendo exatamente esse formato (e só então chamam de "cobrança" e não de "devolução"). O RH pode ajustar os horários aqui.
+    const ocoPrev = (typeof todasJustificativasZap !== 'undefined' && todasJustificativasZap) ? todasJustificativasZap.find(j => j.id === idOcorrencia) : null;
+    const comHorarios = !!(ocoPrev && ocoPrev.criado_por);
+    const camposAntes = [];
+    if (comHorarios) {
+        const base = String(ocoPrev.motivo_rh || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const m = base.match(/(?:faltou bater o ponto|inconsistencia) na:\s*(.+?)\.(?:\s|$)/i);
+        if (m) m[1].split(',').forEach(n => {
+            const t = n.toLowerCase().trim();
+            const c = t.startsWith('entrada') ? 'entrada' : t.startsWith('ida') ? 'ida_refeicao' : t.startsWith('volta') ? 'volta_refeicao' : t.startsWith('sa') ? 'saida' : '';
+            if (c && camposAntes.indexOf(c) < 0) camposAntes.push(c);
+        });
+    }
+    const respDev = await pedirMotivoDevolucao(nomeColab, comHorarios ? { horarios: camposAntes } : undefined);
+    if (!respDev) return;
+    const motivoTexto = comHorarios ? respDev.texto : respDev;     // o que o colaborador lê no WhatsApp
+    const camposDev = comHorarios ? respDev.campos : [];
+    const ROT_HORA = { entrada: 'Entrada', ida_refeicao: 'Ida para Refeição', volta_refeicao: 'Volta da Refeição', saida: 'Saída' };
+    const ordemHora = ['entrada', 'ida_refeicao', 'volta_refeicao', 'saida'];
+    // O que fica gravado (e vai no link): horários no formato lido pelo app/site + o texto do RH.
+    const motivoRecusa = camposDev.length
+        ? 'Faltou bater o ponto na: ' + ordemHora.filter(c => camposDev.indexOf(c) >= 0).map(c => ROT_HORA[c]).join(', ') + '. Por favor, justifique o ocorrido. Devolvido pelo RH: ' + motivoTexto
+        : motivoTexto;
 
     const confirmado = await mostrarConfirmacao(`Deseja devolver a justificativa para ${nomeColab} via WhatsApp e limpar os dados preenchidos?`, "Devolver Justificativa");
     if (!confirmado) return;
@@ -61262,7 +61300,7 @@ window.devolverJustificativa = async function(idOcorrencia, nomeColab, idColab, 
             sucessoZap = await enviarMensagemGraphAPI(
                 fone,
                 'ocorrencia_recusada',
-                [primeiroNome, dataFormatada, motivoRecusa],
+                [primeiroNome, dataFormatada, motivoTexto],
                 null,
                 parametrosDaURL
             );
@@ -61290,7 +61328,7 @@ window.devolverJustificativa = async function(idOcorrencia, nomeColab, idColab, 
             sucessoZap = await enviarMensagemGraphAPI(
                 fone,
                 'ocorrencia_recusada',
-                [primeiroNome, dataFormatada, motivoRecusa],
+                [primeiroNome, dataFormatada, motivoTexto],
                 null,
                 parametrosDaURLVoluntario
             );
