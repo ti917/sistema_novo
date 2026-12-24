@@ -23132,8 +23132,8 @@ async function carregarPerfil(id) {
         }
         
        // 👇 A CORREÇÃO ENTRA AQUI: Apenas o BI vem ESCONDIDO por padrão para o Gestor! A Captação foi liberada.
-if ((idMenu === 'tela-bi' || idMenu === 'tela-escala-prevista') && data.perfil === 'Gestor') {
-    return false;
+if ((idMenu === 'tela-bi' || idMenu === 'tela-escala-prevista' || idMenu === 'tela-relatorios-admin') && data.perfil === 'Gestor') {
+    return false; // Relatórios do Gestor (24/12/2026): desligado por padrão; só aparece se o Admin marcar em Configurar Acessos
 }
         
         return true; // O resto fica visível por padrão
@@ -23285,6 +23285,7 @@ if ((idMenu === 'tela-bi' || idMenu === 'tela-escala-prevista') && data.perfil =
         if (isVisible('tela-ferias')) menu.innerHTML += `<button class="nav-btn" data-target="tela-ferias" style="color: #ffd54f;"><i class="fa-solid fa-plane-departure"></i> <span>Solicitar Férias</span></button>`;
         if (isVisible('tela-rescisao')) menu.innerHTML += `<button class="nav-btn" data-target="tela-rescisao" style="color: var(--cor-perigo);"><i class="fa-solid fa-user-slash"></i> <span>Rescisões</span></button>`;
         if (isVisible('tela-estoque')) menu.innerHTML += `<button class="nav-btn" data-target="tela-estoque" style="color: #00bcd4;"><i class="fa-solid fa-boxes-stacked"></i> <span>Estoque / EPIs</span></button>`;
+        if (isVisible('tela-relatorios-admin')) menu.innerHTML += `<button class="nav-btn" data-target="tela-relatorios-admin" style="color: #4fc3f7;"><i class="fa-solid fa-chart-simple"></i> <span>Relatórios</span></button>`;
         // 🆕 Patrimônios (QR Code) liberado também pro Gestor: ele cadastra e vê os itens
         // da(s) unidade(s) dele (nunca de todas as unidades, isso continua exclusivo do
         // Admin — ver a restrição em window.carregarItensPatrimonio e
@@ -41622,13 +41623,14 @@ window.menusDoPerfil = function(perfil) {
     { id: 'tela-compras-pedido', icone: 'fa-cart-shopping', nome: 'Pedir Compras' },
     { id: 'tela-uniformes', icone: 'fa-shirt', nome: 'Uniformes (Entrega e Devolução)' },
     { id: 'tela-acidentes', icone: 'fa-truck-medical', nome: 'Acidente de Trabalho (CAT)' },
-    { id: 'tela-cobertura-ponto', icone: 'fa-right-left', nome: 'Cobertura de Ponto' }
+    { id: 'tela-cobertura-ponto', icone: 'fa-right-left', nome: 'Cobertura de Ponto' },
+    { id: 'tela-relatorios-admin', icone: 'fa-chart-simple', nome: 'Relatórios (só da unidade dele)' }
 ];
 };
 
 // Marcado por padrão? (BI, Central e Escalas Previstas vêm DESLIGADOS no Gestor)
 window.menuVisivelPadrao = function(perfil, menuId) {
-    return !(perfil === 'Gestor' && (menuId === 'tela-bi' || menuId === 'tela-solicitacoes' || menuId === 'tela-escala-prevista'));
+    return !(perfil === 'Gestor' && (menuId === 'tela-bi' || menuId === 'tela-solicitacoes' || menuId === 'tela-escala-prevista' || menuId === 'tela-relatorios-admin'));
 };
 
 // Painel de menus dentro do cadastro de novo Admin/Gestor (mesmo visual do Configurar Acessos)
@@ -133276,7 +133278,14 @@ window.relColaboradoresCache = null;
 window.carregarApoioRelatorios = async function() {
     if (window.relColaboradoresCache) return window.relColaboradoresCache;
     const { data } = await supabaseClient.from('perfis').select('id, nome, unidade, empresa, status, dados_admissao, dados_rescisao').eq('perfil', 'Colaborador');
-    window.relColaboradoresCache = data || [];
+    let lista = data || [];
+    // 🔒 Gestor (24/12/2026): só enxerga colaboradores das unidades dele (e dos cargos que ele cuida). Todos os relatórios
+    // liberados ao Gestor montam as linhas a partir DESTA lista, então nada de outra unidade entra.
+    if (window.relEhGestor()) {
+        const minhas = window.relUnidadesDoGestor();
+        lista = lista.filter(c => minhas.has(String(c.unidade || '').trim()) && window.gestorCuidaDoColab(c));
+    }
+    window.relColaboradoresCache = lista;
     return window.relColaboradoresCache;
 };
 
@@ -133287,7 +133296,30 @@ window.relMinToHr = function(mins) {
     return (isNeg && tot > 0 ? '-' : '') + String(h).padStart(2, '0') + 'h ' + String(m).padStart(2, '0') + 'm';
 };
 
+// 🔒 Relatórios do Gestor (24/12/2026): só estes tipos, e só com dados da unidade dele. Ficam de fora: Relatório Mensal,
+// Registros de Ponto (mostra localização/foto — o termo de LGPD diz que o gestor não vê), desligamentos de todo o sistema e os
+// cadastros/listas gerais (unidades, empresas, PJs, pendências do Admin, notificações, ocorrências e solicitações gerais).
+window.REL_TIPOS_GESTOR = ['jornada_espelho', 'justificativas_ponto', 'atrasos', 'faltas', 'horas_extras', 'escalas',
+    'banco_horas_normal', 'banco_horas_periodo', 'abonos', 'afastamentos_ferias', 'colaboradores', 'folguistas'];
+window.relEhGestor = function() { return typeof usuarioAtual !== 'undefined' && !!usuarioAtual && usuarioAtual.perfil === 'Gestor'; };
+window.relUnidadesDoGestor = function() {
+    return new Set(String((typeof usuarioAtual !== 'undefined' && usuarioAtual && usuarioAtual.unidade) || '').split(',').map(u => u.trim()).filter(Boolean));
+};
+window.relAplicarModoGestor = function() {
+    if (!window.relEhGestor()) return;
+    const sel = document.getElementById('rel-tipo');
+    if (sel) {
+        Array.from(sel.querySelectorAll('option')).forEach(o => { if (o.value && !window.REL_TIPOS_GESTOR.includes(o.value)) o.remove(); });
+        Array.from(sel.querySelectorAll('optgroup')).forEach(g => { if (!g.querySelector('option')) g.remove(); });
+    }
+    const ft = document.getElementById('rel-filtro-tipo');
+    if (ft) Array.from(ft.querySelectorAll('option')).forEach(o => { if (o.value === 'empresa') o.remove(); });
+    const ag = document.getElementById('rel-agrupar');
+    if (ag) Array.from(ag.querySelectorAll('option')).forEach(o => { if (o.value === 'empresa') o.remove(); });
+};
+
 window.inicializarRelatoriosAdmin = function() {
+    window.relAplicarModoGestor();
     // Reset básico ao entrar na tela - mantém seleção se já houver
     window.relColaboradoresCache = null;
     // Calendário duplo (2 meses), igual ao usado no VT/VR/BI
@@ -133374,7 +133406,8 @@ window.atualizarSelectFiltroRelatorio = async function() {
                 const ant = porNome[u.nome];
                 porNome[u.nome] = ant ? { ativa: ant.ativa || ativa, visivel: ant.visivel || visivel } : { ativa, visivel };
             });
-            opcoes = Object.keys(porNome).filter(n => porNome[n].visivel).map(n => ({ v: n, t: n, inativo: !porNome[n].ativa }))
+            const _minhasU = window.relEhGestor() ? window.relUnidadesDoGestor() : null;
+            opcoes = Object.keys(porNome).filter(n => porNome[n].visivel && (!_minhasU || _minhasU.has(n))).map(n => ({ v: n, t: n, inativo: !porNome[n].ativa }))
                 .sort((a, b) => (a.inativo - b.inativo) || a.t.localeCompare(b.t, 'pt-BR'));
         } else if (dim === 'cargo') {
             const { data } = await supabaseClient.from('cargos_oficiais').select('nome').order('nome');
@@ -134454,6 +134487,7 @@ window.gerarRelatorioMensalExcel = async function() {
 window.gerarRelatorioAdmin = async function() {
     const tipo = document.getElementById('rel-tipo').value;
     if (!tipo) return mostrarAlerta('Selecione o tipo de relatório!', 'aviso');
+    if (window.relEhGestor() && !window.REL_TIPOS_GESTOR.includes(tipo)) return mostrarAlerta('Esse relatório é só do RH.', 'aviso');
     if (tipo === 'relatorio_mensal') return window.gerarRelatorioMensalExcel();
     if (tipo === 'desligamentos_excel') return window.gerarRelatorioDesligamentosExcel();
 
@@ -134919,7 +134953,7 @@ window.gerarRelatorioAdmin = async function() {
                         he50Fmt: window.relMinToHr(he50), he100Fmt: window.relMinToHr(he100),
                         noturnoFmt: window.relMinToHr(minNoturno), saldoFmt: usaBancoUnid ? window.relMinToHr(saldoAcumulado) : '—',
                         motivo: motivo || '-',
-                        _cobrarId: _cobrarIdLinha, _ajusteDetalhe: _ajusteDetalheLinha,
+                        _cobrarId: (window.pontoEhRH && window.pontoEhRH()) ? _cobrarIdLinha : null, // só RH/Admin cobra justificativa; Gestor só consulta, _ajusteDetalhe: _ajusteDetalheLinha,
                         _editadosCampos: camposEditadosDia,
                         _min: { credito: credito, debito: debito, intervalo: minIntervalo, normais: normais, he50: he50, he100: he100, noturno: minNoturno },
                         _grupo: colab.nome,
