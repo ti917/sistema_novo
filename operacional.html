@@ -387,7 +387,7 @@ const fmt=v=>(Number(v)||0).toLocaleString('pt-BR',{style:'currency',currency:'B
 const z2=n=>String(n).padStart(2,'0');
 const today=()=>{const d=new Date();return d.getFullYear()+'-'+z2(d.getMonth()+1)+'-'+z2(d.getDate())};
 const br=s=>s?String(s).split('-').reverse().join('/'):'—';
-function toast(t){const e=$('#toast');e.textContent=t;e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,2800)}
+function toast(t,ms){const e=$('#toast');e.textContent=t;e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,ms||2800)}
 
 const SUPABASE_URL='https://kefvwdxebzgedugqeimz.supabase.co';
 const SUPABASE_ANON_KEY='sb_publishable_sWWZGDqK5Wy_n2ngT2xxWA_NX4gSNTo';
@@ -498,11 +498,63 @@ function acoesDe(k,r){
   if(s==='Enviado ao Financeiro'&&k!=='compras')out.push(['Iniciar manutenção','Em andamento','var(--ok)']); // compra: quem decide e conclui é o Financeiro
   return out;
 }
+// ---- aviso da Clara aos aprovadores: guarda o resultado no pedido e mostra na tela (quem foi avisado, entrega, falhas) ----
+const AV={log:[],ok:false,carregando:false,t:0};
+const avisoToast=res=>res.ok?'A Clara avisou quem aprova.':'Atenção: a Clara avisou '+res.avisados+' de '+res.total+' aprovador(es).'+(res.erro?' '+res.erro:'')+' Veja na aba Aprovações.';
+async function avisarAprovadores(key,id){
+  const total=cfg().aprovadores.length;const res={ok:false,avisados:0,total,erro:''};
+  try{
+    const r=await sb.functions.invoke('smooth-service',{body:{action:'compras_notificar',tipo:'op_aprovacao',registro_id:id}});
+    if(r&&r.error){let m=(r.error&&r.error.message)||'falha ao chamar a Clara';try{const j=await r.error.context.json();m=j.error||j.erro||m}catch(_){}res.erro=m}
+    else{const x=(r&&r.data)||{};res.avisados=Number(x.avisados)||0;res.erro=x.erro||'';res.ok=!!x.ok&&res.avisados>=total&&!res.erro}
+  }catch(e){res.erro=(e&&e.message)||String(e)}
+  try{const cur=S[key].find(x=>x.id===id);if(cur&&cur.status==='Aguardando aprovação')await put(key,id,{...cur,avisoClara:{em:new Date().toISOString(),avisados:res.avisados,total,erro:String(res.erro||'').slice(0,300)}})}catch(_){}
+  AV.t=0;return res;
+}
+async function carregarAvisos(){
+  if(AV.carregando)return;AV.carregando=true;
+  try{
+    const desde=new Date(Date.now()-3*86400000).toISOString();
+    const {data,error}=await sb.from('mensagens_whatsapp_log').select('nome_colaborador,status,erro_detalhe,criado_em').eq('enviado_por','clara-compras').gte('criado_em',desde).order('criado_em',{ascending:false}).limit(300);
+    if(!error&&data){AV.log=data;AV.ok=true}
+  }catch(_){}
+  AV.carregando=false;AV.t=Date.now();render();
+}
+function avisoEntrega(r){
+  if(!AV.ok)return '';
+  const nomes=cfg().aprovadores.map(a=>a.nome).filter(Boolean);if(!nomes.length)return '';
+  const t0=r.avisoClara&&r.avisoClara.em?new Date(r.avisoClara.em).getTime()-120000:(r.envioAprov?new Date(r.envioAprov+'T00:00:00').getTime():0);
+  const TXT={lido:['leu','ok'],entregue:['recebeu (não leu)','in'],enviado:['enviado, aguardando entrega','warn'],falhou:['NÃO ENTREGOU','bad']};
+  return nomes.map(n=>{
+    const l=AV.log.filter(x=>_nm(x.nome_colaborador)===_nm(n)&&new Date(x.criado_em).getTime()>=t0)[0];
+    if(!l)return `<span class="chip warn">${esc(n)}: sem registro de envio</span>`;
+    const tt=TXT[l.status]||[String(l.status||'?'),'warn'];
+    const det=l.status==='falhou'&&/re-engagement|131047/i.test(String(l.erro_detalhe||''))?' (fora da janela de 24h: a pessoa precisa falar com a Clara antes)':'';
+    return `<span class="chip ${tt[1]}">${esc(n)}: ${esc(tt[0])}</span>${det?`<span class="muted small">${esc(det)}</span>`:''}`;
+  }).join(' ');
+}
+function avisoHtml(r){
+  if(!cfg().aprovacao||r.status!=='Aguardando aprovação')return '';
+  const a=r.avisoClara;let h='';
+  if(!a)h='<span class="chip warn">Sem registro do aviso da Clara</span>';
+  else{const ok=a.avisados>=a.total&&!a.erro;h=`<span class="chip ${ok?'ok':'bad'}">Clara avisou ${a.avisados} de ${a.total}</span>`+(a.erro?`<div class="small" style="color:var(--bad)">${esc(a.erro)}</div>`:'')}
+  const e=avisoEntrega(r);if(e)h+=`<div style="margin-top:4px">${e}</div>`;
+  h+=`<div><button class="btn" type="button" data-reaviso="${esc(r.id)}" style="margin-top:4px">Avisar de novo</button></div>`;
+  return `<div class="small" style="margin-top:6px">${h}</div>`;
+}
+async function reavisar(id){
+  const key=FLUX_KEYS.find(k=>S[k].some(x=>x.id===id));if(!key)return;
+  if(!confirm('A Clara vai mandar o aviso de novo para: '+(aprovNomes()||'os aprovadores')+'. Confirmar?'))return;
+  toast('Avisando de novo…');
+  const res=await avisarAprovadores(key,id);
+  toast(avisoToast(res),res.ok?2800:8000);
+  setTimeout(()=>{AV.t=0;render()},4000);
+}
 // grava a mudança de status; para compras que vão ao Financeiro, cria o pedido na fila do Suprimentos
 async function aplicar(key,id,d,prev){
   const vaiFin=key==='compras'&&d.status==='Enviado ao Financeiro'&&!d.pedido_id;
   await put(key,id,d);
-  if(d.status==='Aguardando aprovação'&&prev.status!=='Aguardando aprovação'&&cfg().aprovacao){try{sb.functions.invoke('smooth-service',{body:{action:'compras_notificar',tipo:'op_aprovacao',registro_id:id}}).then(r=>{const x=r&&r.data;if(x&&x.ok)toast('A Clara avisou quem aprova.')}).catch(()=>{})}catch(_){}}
+  if(d.status==='Aguardando aprovação'&&prev.status!=='Aguardando aprovação'&&cfg().aprovacao){try{avisarAprovadores(key,id).then(res=>toast(avisoToast(res),res.ok?2800:8000)).catch(()=>{})}catch(_){}}
   if(!vaiFin)return;
   try{
     const {data,error}=await sb.rpc('op_enviar_ao_financeiro',{p_registro:id});
@@ -934,7 +986,7 @@ function viewFila(){
   const por=p=>its.filter(x=>parado(x.r)===p).sort((a,b)=>diasDesde(desde(b.r))-diasDesde(desde(a.r)));
   const antigo=its.reduce((m,x)=>Math.max(m,diasDesde(desde(x.r))),0);
   const bloco=p=>{const l=por(p);return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px"><h3 style="margin:0">${p==='Aprovador'?'Aprovação':p} <span class="muted small">· ${esc(pessoaTxt(p))}</span></h3><span class="chip ${l.length?'warn':'ok'}">${l.length} pedido(s)</span></div>
-    ${l.length?`<div class="tw"><table><thead><tr><th>Pedido</th><th>Urgência</th><th>Enviado</th><th class="n">Parado</th><th>Cotação</th><th>Ação</th></tr></thead><tbody>${l.map(({k,r})=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span> <b>${esc(r.item||r.equipamento)}</b><div class="muted small">${esc(unitName(r.unidade))}${r.setor?' · '+esc(r.setor):''}${r.solicitante?' · solic.: '+esc(r.solicitante):''}</div>${chip(r.status)}</td><td>${chip(r.urgencia||'Média')}</td><td class="small">Aprovação: ${br(r.envioAprov)}<br>Financeiro: ${br(r.envioFin)}</td><td class="n"><b>${diasDesde(desde(r))}</b> dia(s)</td><td>${k==='compras'?cotCell(r):'<span class="muted small">—</span>'}</td><td>${acoesFila(k,r)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Nada parado aqui.</div>'}</div>`};
+    ${l.length?`<div class="tw"><table><thead><tr><th>Pedido</th><th>Urgência</th><th>Enviado</th><th class="n">Parado</th><th>Cotação</th><th>Ação</th></tr></thead><tbody>${l.map(({k,r})=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span> <b>${esc(r.item||r.equipamento)}</b><div class="muted small">${esc(unitName(r.unidade))}${r.setor?' · '+esc(r.setor):''}${r.solicitante?' · solic.: '+esc(r.solicitante):''}</div>${chip(r.status)}${avisoHtml(r)}</td><td>${chip(r.urgencia||'Média')}</td><td class="small">Aprovação: ${br(r.envioAprov)}<br>Financeiro: ${br(r.envioFin)}</td><td class="n"><b>${diasDesde(desde(r))}</b> dia(s)</td><td>${k==='compras'?cotCell(r):'<span class="muted small">—</span>'}</td><td>${acoesFila(k,r)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Nada parado aqui.</div>'}</div>`};
   return `<div class="kpis">${ap?kpi('Aguardando aprovação',por('Aprovador').length,por('Aprovador').length>0):''}${kpi('No Financeiro',por('Financeiro').length,por('Financeiro').length>0)}${kpi('Com o solicitante',por('Solicitante').length)}${kpi('Mais antigo (dias)',antigo,antigo>3)}</div>
   <div class="card"><div class="muted small">${ap?'Fluxo atual: quem solicita envia para aprovação de <b>'+esc(aprovNomes()||'(ninguém configurado)')+'</b>; depois de aprovado, o pedido vai para o Financeiro.':'A aprovação está <b>desligada</b>: o pedido vai direto da solicitação para o Financeiro.'} Aqui você vê com quem cada pedido está parado e há quantos dias.</div></div>
   ${ap?bloco('Aprovador'):''}${bloco('Financeiro')}${bloco('Solicitante')}`}
@@ -1450,7 +1502,7 @@ function render(){
   if(tab==='tarefas')ligarTarefas();
   if(tab==='agenda')ligarAgenda();
   if(tab==='fornecedores')ligarForn();
-  if(tab==='fila'&&!RC.carregando&&Date.now()-RC.t>15000)carregarResumoCot();if(tab==='geral'&&!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(tab==='geral'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos();if(tab==='colaboradores'){ligarEquipe();if(!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos()}
+  if(tab==='fila'&&!RC.carregando&&Date.now()-RC.t>15000)carregarResumoCot();if(tab==='fila'&&cfg().aprovacao&&!AV.carregando&&Date.now()-AV.t>15000&&FLUX_KEYS.some(k=>S[k].some(x=>x.status==='Aguardando aprovação')))carregarAvisos();if(tab==='geral'&&!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(tab==='geral'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos();if(tab==='colaboradores'){ligarEquipe();if(!EQ.carregado&&!EQ.carregando&&!EQ.erro)carregarEquipe();if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando&&!CT.erro)carregarContratos()}
   const q=$('#q');if(q){q.oninput=()=>{F.q=q.value.trim().toLowerCase();render()};if(keep){q.focus();q.setSelectionRange(q.value.length,q.value.length)}}
   const fs=$('#fst');if(fs)fs.onchange=()=>{F.st=fs.value;render()};
   const cs=$('#cfg-salvar');if(cs)cs.onclick=async()=>{
@@ -1459,7 +1511,7 @@ function render(){
     try{await put('config',CFG_ID,{aprovacao:ap,aprovadores:lista});toast('Configuração salva')}catch(e){}};
 }
 $('#view').addEventListener('change',async e=>{const i=e.target.closest('[data-qtd],[data-ctr]');if(!i)return;const campo=i.dataset.ctr!==undefined?'contratado':'funcionarios';const p=S.postos.find(x=>x.id===(i.dataset.ctr??i.dataset.qtd));if(!p)return;const v=i.value===''?'':Math.max(0,Math.round(Number(i.value)));try{await put('postos',p.id,{...p,[campo]:v})}catch(er){}});
-$('#view').onclick=e=>{if(e.target.closest('input'))return;const sc_=e.target.closest('[data-scroll]');if(sc_){const el=document.getElementById(sc_.dataset.scroll);if(el){el.scrollIntoView({behavior:'smooth',block:'start'})}return}const gt=e.target.closest('[data-goto]');if(gt){tab=gt.dataset.goto;F.q='';F.st=gt.dataset.st||'';if(gt.dataset.modo)EQ.modo=gt.dataset.modo;render();window.scrollTo(0,0);return}const cv0=e.target.closest('[data-cotver]');if(cv0){abrirCotacao(cv0.dataset.cotver);return}const td=e.target.closest('[data-tdone]');if(td){tarefaToggle(td.dataset.tdone);return}const ad=e.target.closest('[data-adone]');if(ad){agendaToggle(ad.dataset.adone);return}const ag=e.target.closest('[data-ag]');if(ag){agClick(ag.dataset.ag);return}const sb=e.target.closest('[data-sub]');if(sb){sub=sb.dataset.sub;F.q='';F.st='';render();return}const pd=e.target.closest('[data-pdf]');if(pd){const [pk,pid]=pd.dataset.pdf.split('|');const pr=S[pk].find(x=>x.id===pid);if(pr)pedidoPDF(pk,{...pr,envioDaniela:pr.envioDaniela||today()});return}const cp=e.target.closest('[data-comp]');if(cp){const ur=S.uniformes.find(x=>x.id===cp.dataset.comp);if(ur)comprovantePDF([ur],'comprovante-uniforme-'+slugf(ur.nome));return}
+$('#view').onclick=e=>{if(e.target.closest('input'))return;const sc_=e.target.closest('[data-scroll]');if(sc_){const el=document.getElementById(sc_.dataset.scroll);if(el){el.scrollIntoView({behavior:'smooth',block:'start'})}return}const gt=e.target.closest('[data-goto]');if(gt){tab=gt.dataset.goto;F.q='';F.st=gt.dataset.st||'';if(gt.dataset.modo)EQ.modo=gt.dataset.modo;render();window.scrollTo(0,0);return}const rv0=e.target.closest('[data-reaviso]');if(rv0){reavisar(rv0.dataset.reaviso);return}const cv0=e.target.closest('[data-cotver]');if(cv0){abrirCotacao(cv0.dataset.cotver);return}const td=e.target.closest('[data-tdone]');if(td){tarefaToggle(td.dataset.tdone);return}const ad=e.target.closest('[data-adone]');if(ad){agendaToggle(ad.dataset.adone);return}const ag=e.target.closest('[data-ag]');if(ag){agClick(ag.dataset.ag);return}const sb=e.target.closest('[data-sub]');if(sb){sub=sb.dataset.sub;F.q='';F.st='';render();return}const pd=e.target.closest('[data-pdf]');if(pd){const [pk,pid]=pd.dataset.pdf.split('|');const pr=S[pk].find(x=>x.id===pid);if(pr)pedidoPDF(pk,{...pr,envioDaniela:pr.envioDaniela||today()});return}const cp=e.target.closest('[data-comp]');if(cp){const ur=S.uniformes.find(x=>x.id===cp.dataset.comp);if(ur)comprovantePDF([ur],'comprovante-uniforme-'+slugf(ur.nome));return}
   if(e.target.closest('[data-compall]')){const L=uLista();comprovantePDF(L,'comprovantes-uniforme-'+today());return}
   if(e.target.closest('[data-solpdf]')){solicitacaoPDF(uLista());return}
   const em_=e.target.closest('[data-eqm]');if(em_){EQ.modo=em_.dataset.eqm;if(em_.dataset.ctrec){CT.carregado=false;CT.erro='';carregarContratos();return}if(EQ.modo==='equipe'&&(!EQ.carregado||em_.dataset.eqrec))carregarEquipe();else if(EQ.modo==='postos'&&!CT.carregado&&!CT.carregando)carregarContratos();else render();return}const ee_=e.target.closest('[data-eqesc]');if(ee_){abrirEscalaMes(ee_.dataset.eqesc);return}const fn_=e.target.closest('[data-fnew]');if(fn_){abrirForn();return}const fe_=e.target.closest('[data-fedit]');if(fe_){abrirForn(FORN.find(x=>x.id===fe_.dataset.fedit));return}const nt=e.target.closest('[data-newtask]');if(nt){const pj=S.projetos.find(x=>x.id===nt.dataset.newtask);openForm(SCH.tarefas,null,{projeto:nt.dataset.newtask,unidade:pj?pj.unidade:''});return}const fa=e.target.closest('[data-fast]');if(fa){fast(fa.dataset.fast);return}const n=e.target.closest('[data-new]');if(n){openForm(SCH[n.dataset.new]);return}
