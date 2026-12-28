@@ -130419,9 +130419,24 @@ window.salvarAjusteDia = async function(idCartao) {
     }
 };
 
+// Justificativas de ESQUECIMENTO do colaborador para o dia (pendentes ou já concluídas; devolvidas não valem), com os horários que ele informou.
+window._ajJustificativasEsquecimentoDoDia = async function(b) {
+    const { data, error } = await supabaseClient.from('ocorrencias_ponto').select('*').eq('colaborador_id', b.colaborador_id).eq('data_falha', b.data).in('status', ['Pendente', 'Concluído']);
+    if (error) throw error;
+    return (data || []).filter(function(o) {
+        const mt = String(o.justificativa || '').match(/\[TIPO_OFICIAL:([^\]]+)\]/);
+        return !mt || mt[1].trim() === 'Esquecimento';
+    });
+};
+
 // Regras da INCLUSÃO de marcação (só roda quando o ajuste ACRESCENTA marcação ao dia; mudar o horário de uma marcação que já existe não entra aqui).
-// Devolve o texto do erro ou '' se pode salvar. Se algo falhar na checagem, deixa salvar (não trava o RH por erro técnico).
+// Devolve o texto do erro ou '' se pode salvar. Se algo falhar na checagem, deixa salvar (não trava o RH por erro técnico) — EXCETO a trava dos 10 min,
+// que falha fechada (se não deu pra conferir a justificativa, não libera).
+// Parecer da advogada (28/12/2026, MTE Perguntas e Respostas nº 55 e 56; Portaria 671 art. 82 §único): batida esquecida é omissão e pode ser incluída
+// mesmo passando de 10 min, DESDE QUE os horários sejam exatamente os que o colaborador informou na justificativa (nunca sugeridos/estimados pelo RH).
+window._ajInclusaoJustId = null;
 window._ajValidarInclusao = async function(b) {
+    window._ajInclusaoJustId = null;
     const chaves = ['entrada', 'ida_refeicao', 'volta_refeicao', 'saida'];
     const els = chaves.map(function(k) { return document.getElementById('aj-' + k); });
     if (els.some(function(e) { return !e; })) return '';
@@ -130446,7 +130461,24 @@ window._ajValidarInclusao = async function(b) {
             if (finais[1] && finais[2]) { const i1 = mi(finais[1]), v1 = mi(finais[2]); if (i1 !== null && v1 !== null) trab -= dif(i1, v1); }
             const ri = mi(ref.refIni), rf = mi(ref.refFim); if (ri !== null && rf !== null) meta -= dif(ri, rf);
             if (trab > meta + 10) {
-                return 'Não foi possível salvar: essa inclusão deixaria o dia com <b>' + Math.floor((trab - meta) / 60) + 'h' + String((trab - meta) % 60).padStart(2, '0') + ' a mais que a jornada</b>. A Portaria 671 não permite incluir marcação para lançar hora extra; hora extra tem que vir de marcação batida pelo colaborador ou de hora extra solicitada e aprovada.';
+                const hhmmJ = function(v) { const t = String(v || '').trim(); return /^\d{2}:\d{2}/.test(t) ? t.slice(0, 5) : ''; };
+                let liberada = false, erroJust = false;
+                try {
+                    const justs = await window._ajJustificativasEsquecimentoDoDia(b);
+                    for (let ji = 0; ji < justs.length && !liberada; ji++) {
+                        const inf = chaves.map(function(k) { return hhmmJ(justs[ji][k]); }).filter(Boolean);
+                        if (!inf.length) continue;
+                        // todo horário que o RH está colocando (e que não é uma batida que já existia) tem que ser um dos informados pelo colaborador
+                        const inventados = finais.filter(function(t) { return t && iniciais.indexOf(t) < 0 && inf.indexOf(t) < 0; });
+                        const usouInformado = finais.some(function(t) { return t && iniciais.indexOf(t) < 0 && inf.indexOf(t) >= 0; });
+                        if (!inventados.length && usouInformado) { liberada = true; window._ajInclusaoJustId = justs[ji].id || null; }
+                    }
+                } catch (eJ) { erroJust = true; console.warn('Conferência da justificativa na inclusão:', eJ); }
+                if (!liberada) {
+                    return 'Não foi possível salvar: essa inclusão deixaria o dia com <b>' + Math.floor((trab - meta) / 60) + 'h' + String((trab - meta) % 60).padStart(2, '0') + ' a mais que a jornada</b>. '
+                        + (erroJust ? 'Não consegui conferir a justificativa do colaborador agora; tente de novo. ' : '')
+                        + 'Passar de 10 minutos só é permitido quando o colaborador esqueceu de bater e <b>enviou a justificativa de esquecimento</b>, e os horários lançados são <b>exatamente os que ele informou</b> (use o botão "Corrigir o ponto com estes horários"). O RH não pode estimar nem sugerir horário; hora extra sem justificativa tem que vir de marcação batida pelo colaborador ou de hora extra solicitada e aprovada (MTE, Perguntas e Respostas nº 55 e 56).';
+                }
             }
         }
     }
@@ -130521,10 +130553,18 @@ window._salvarAjusteDiaImpl = async function(idCartao) {
     if (!mudou) { mostrarAlerta('Nenhum horário foi alterado.', 'info'); return; }
     // Parecer da advogada (15/12/2026): incluir marcação esquecida só vale se o dia não ficar com número ÍMPAR de marcações
     // e a inclusão NÃO pode servir pra lançar hora extra (Portaria 671, art. 82 §único; MTE Perguntas e Respostas nº 55 e 56).
+    // Esclarecimento (28/12/2026): batida esquecida é omissão; passa de 10 min se os horários forem os informados pelo colaborador na justificativa.
     try {
         const msgRegra = await window._ajValidarInclusao(b);
         if (msgRegra) { mostrarAlerta(msgRegra, 'erro'); return; }
     } catch (eRegra) { console.warn('Validação da inclusão de marcação:', eRegra); }
+    // Inclusão liberada pela justificativa do colaborador: guarda qual foi (rastro para o espelho/AEJ e para a fiscalização)
+    if (window._ajInclusaoJustId) {
+        const idJ = window._ajInclusaoJustId;
+        Object.keys(correcoes).forEach(function(k) { const c = correcoes[k]; if (c && typeof c === 'object' && c.em === agora && !c.desconsiderada) c.justificativa_colaborador_id = idJ; });
+        historico.forEach(function(h) { if (h && h.editado_em === agora) h.justificativa_colaborador_id = idJ; });
+        window._ajInclusaoJustId = null;
+    }
     try {
         const patch = { correcoes: correcoes, historico_edicoes: historico };
         await window.aplicarPatchPontoDiario(b.id, patch);
