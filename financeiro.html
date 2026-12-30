@@ -25186,6 +25186,29 @@ window.precarregarListasFinanceiro = async function () {
       mostrarAlerta('Não consegui registrar: ' + msg, 'erro');
     }
   };
+  // Entrega: quem vai entregar (Fornecedor hoje; Operacional no futuro) e a previsão. Fica editável até o recebimento completo.
+  var ENT = { fornecedor: 'Fornecedor', operacional: 'Operacional da Soul' };
+  function painelEntrega(p){
+    if (!p) return '';
+    var ped = p.status === 'aprovado' && p.etapa !== 'em_cotacao' && p.etapa !== 'aguardando_ok', com = p.status === 'comprado' && p.recebimento_status !== 'completo';
+    if (!ped && !com) return '';
+    var por = p.entrega_por || 'fornecedor';
+    var sel = '<select id="cp-entrega-por" class="modern-input" style="min-width:190px;">' + Object.keys(ENT).map(function(k){ return '<option value="'+k+'"'+(k === por ? ' selected' : '')+'>'+ENT[k]+'</option>'; }).join('') + '</select>';
+    return '<div style="margin:0 20px 12px;padding:12px 14px;border-radius:12px;border:1px solid var(--cor-borda);background:rgba(255,255,255,.03);">'
+      + '<div style="font-weight:800;margin-bottom:8px;"><i class="fa-solid fa-truck"></i> Entrega</div>'
+      + '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end;"><div><label style="font-size:.72rem;">Quem vai entregar</label><br>'+sel+'</div>'
+      + '<div><label style="font-size:.72rem;">Previsão de chegada <span style="color:var(--cor-texto-secundario);font-weight:400;">(opcional)</span></label><br><input id="cp-entrega-prev" type="date" class="modern-input" value="'+esc(p.entrega_previsao || '')+'"></div>'
+      + (com ? '<button class="btn-export" onclick="CP_salvarEntrega()"><i class="fa-solid fa-floppy-disk"></i> Salvar entrega</button>' : '<span style="font-size:.78rem;color:var(--cor-texto-secundario);">Vai junto quando você marcar como comprado.</span>')
+      + '</div></div>';
+  }
+  window.CP_salvarEntrega = async function(){
+    var c = CP.cur; if (!c) return;
+    var por = (document.getElementById('cp-entrega-por') || {}).value || 'fornecedor', prev = (document.getElementById('cp-entrega-prev') || {}).value || null;
+    var r = await sb().from('compras_pedidos').update({ entrega_por: por, entrega_previsao: prev, atualizado_em: new Date().toISOString() }).eq('id', c.ped.id);
+    if (r.error) return mostrarAlerta(/entrega_/i.test(r.error.message || '') ? 'Falta rodar o SQL compras_entrega.sql no Supabase.' : 'Não consegui salvar: ' + r.error.message, 'erro');
+    c.ped.entrega_por = por; c.ped.entrega_previsao = prev;
+    mostrarAlerta('Entrega salva: ' + ENT[por] + (prev ? ', previsão ' + prev.split('-').reverse().join('/') : '') + '.', 'sucesso');
+  };
   // Recebimento na unidade: o gestor confirma item por item (com a NF); aqui o Financeiro vê pedido x recebido, quem confirmou e a NF.
   function painelRecebimento(p){
     if (!p || p.status !== 'comprado' || String(p.criado_em) < '2026-12-17T03:00:00Z') return ''; // só pedidos a partir de 17/12/2026
@@ -25387,7 +25410,7 @@ window.precarregarListasFinanceiro = async function () {
       + '</div>'
       + ((c.edita && !p.cotacao_id && opcoesOp(p).length) ? '<div style="padding:10px 20px;border-bottom:1px solid var(--cor-borda);background:rgba(39,174,96,.12);font-size:.86rem;"><i class="fa-solid fa-circle-check" style="color:#27ae60;"></i> <b>Pedido com link e valores vindo do Operacional.</b> Confira a opção escolhida, ajuste se precisar e aprove. Se preferir, mande cotar de novo.</div>' : '')
       + painelEdicao(p)
-      + painelRecebimento(p)
+      + painelEntrega(p) + painelRecebimento(p)
       + painelOpcoes(p)
       + ((c.edita && p.cotacao_id) ? '<div style="padding:10px 20px;border-bottom:1px solid var(--cor-borda);background:rgba(39,174,96,.12);font-size:.86rem;"><i class="fa-solid fa-circle-check" style="color:#27ae60;"></i> <b>Este pedido já veio cotado do Operacional.</b> Os fornecedores e preços abaixo são os de menor preço escolhidos lá. Confira, ajuste se precisar e aprove; não é preciso cotar de novo.</div>' : '')
       + '<div id="cp-teto" style="padding:12px 20px;border-bottom:1px solid var(--cor-borda);"></div>';
@@ -25904,7 +25927,12 @@ window.precarregarListasFinanceiro = async function () {
   };
   window.CP_comprado = async function(){
     if (!CP.cur) return;
-    try { await salvarStatus({ status: 'comprado' }); mostrarAlerta('Pedido marcado como comprado.', 'sucesso'); fechar(); carregarPedidos(); }
+    var por = (document.getElementById('cp-entrega-por') || {}).value || 'fornecedor', prev = (document.getElementById('cp-entrega-prev') || {}).value || null;
+    try {
+      var aviso = '';
+      try { await salvarStatus({ status: 'comprado', entrega_por: por, entrega_previsao: prev }); }
+      catch(eE){ if (!/entrega_/i.test((eE && eE.message) || '')) throw eE; await salvarStatus({ status: 'comprado' }); aviso = ' Só não guardei quem entrega: falta rodar o SQL compras_entrega.sql no Supabase.'; }
+      mostrarAlerta('Pedido marcado como comprado.' + aviso, aviso ? 'aviso' : 'sucesso'); fechar(); carregarPedidos(); }
     catch(e){ mostrarAlerta('Erro: ' + (e.message || e), 'erro'); }
   };
 
@@ -26773,7 +26801,10 @@ window.precarregarListasFinanceiro = async function () {
       }
       // 3) encerra a cotação e marca o pedido como feito
       await sb().from('cotacoes').update({ status: 'encerrada' }).eq('id', c.id);
-      if (c.pedido_compra_id) await sb().from('compras_pedidos').update({ status: 'comprado', etapa: 'pedido_feito', atualizado_em: new Date().toISOString() }).eq('id', c.pedido_compra_id);
+      if (c.pedido_compra_id){
+        await sb().from('compras_pedidos').update({ status: 'comprado', etapa: 'pedido_feito', atualizado_em: new Date().toISOString() }).eq('id', c.pedido_compra_id);
+        try { await sb().from('compras_pedidos').update({ entrega_por: 'fornecedor' }).eq('id', c.pedido_compra_id).is('entrega_por', null); } catch(_) {}   // pedido feito por cotação: o fornecedor entrega (muda no pedido se for a Soul)
+      }
       // 4) Clara manda o pedido a cada fornecedor e avisa o gestor
       var okN = 0, falhas = [], ids = Object.keys(por);
       for (var k = 0; k < ids.length; k++){
