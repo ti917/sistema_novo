@@ -39,6 +39,8 @@ begin
 
     if new.status = 'aprovado' then
         v_st := 'No Financeiro'; v_msg := 'Aprovado pelo Financeiro.';
+    elsif new.status = 'recusado' and coalesce(to_jsonb(new)->>'aprovacao_status', '') = 'recusado' and coalesce(to_jsonb(new)->>'exige_aprovacao', '') = 'operacional' then
+        v_st := 'Recusada'; v_msg := coalesce(nullif(new.motivo_recusa, ''), 'Reprovado na aprovação.');
     elsif new.status = 'recusado' then
         v_st := 'Recusada'; v_msg := 'Recusado pelo Financeiro' || case when coalesce(new.motivo_recusa, '') <> '' then ': ' || new.motivo_recusa else '.' end;
     elsif new.status = 'comprado' then
