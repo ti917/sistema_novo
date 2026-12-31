@@ -498,6 +498,24 @@ const travada=r=>!!(r.pedido_id&&S.fin[r.pedido_id]&&edSt(r)!=='autorizada');
 const FIN_TXT={enviado:'Na fila do Financeiro',aprovado:'Aprovado pelo Financeiro',recusado:'Recusado pelo Financeiro',comprado:'Comprado',cancelado:'Cancelado'};
 // texto da situação no Financeiro (inclui a etapa de aprovação da diretoria)
 const finTxt=r=>{const f=r.pedido_id?S.fin[r.pedido_id]:null;if(f&&f.exige_aprovacao==='operacional'){if(f.aprovacao_status==='aguardando'&&f.status!=='comprado')return 'Aguardando a aprovação da diretoria';if(f.aprovacao_status==='aprovado'&&f.status!=='comprado'&&f.status!=='recusado')return 'Aprovado pela diretoria: o Financeiro vai comprar';if(f.aprovacao_status==='recusado')return 'Reprovado pela diretoria'+(f.aprovacao_motivo?': '+f.aprovacao_motivo:'')}return FIN_TXT[finSt(r)]||'Aguardando o Financeiro'};
+// Situação AUTOMÁTICA da compra: segue o andamento real (Financeiro, aprovação da diretoria, compra, recebimento). Ninguém edita.
+const sitCompra=r=>{
+  const f=r.pedido_id?S.fin[r.pedido_id]:null,st=r.status;
+  if(st==='Reprovada'||st==='Cancelada')return [st,STATUS_TONE[st]||''];
+  if(f){
+    const fs=f.status;
+    if(fs==='comprado'){const rs=recSt(r);if(recAtivo(r)){if(rs==='completo')return ['Recebido na unidade','ok'];if(rs==='parcial')return ['Recebimento parcial','warn'];return ['Comprado: aguardando chegar','in']}return ['Comprado','ok']}
+    if(fs==='cancelado')return ['Cancelado pelo Financeiro',''];
+    if(fs==='recusado')return [f.exige_aprovacao==='operacional'&&f.aprovacao_status==='recusado'?'Reprovado pela diretoria':'Recusado pelo Financeiro','bad'];
+    const t=finTxt(r);
+    return [t,/diretoria/.test(t)&&/Aguardando/.test(t)?'warn':/Aprovado/.test(t)?'ok':'in'];
+  }
+  if(st==='Aguardando envio')return ['Aguardando envio ao Financeiro',''];
+  if(st==='Aguardando aprovação')return ['Aguardando aprovação da diretoria','warn'];
+  if(st==='Enviado ao Financeiro'||st==='Aprovado')return ['Aguardando o Financeiro','in'];
+  return [st||'—',STATUS_TONE[st]||''];
+};
+const chipSit=(k,r)=>{if(k!=='compras')return chip(r.status);const [t,c]=sitCompra(r);return `<span class="chip ${c}">${esc(t)}</span>`};
 const parado=r=>{if((r.status==='Enviado ao Financeiro'||(r.status==='Aprovado'&&r.pedido_id))&&FIN_FIM.includes(finSt(r)))return '';if(r.status==='Aprovado'&&r.pedido_id)return 'Financeiro';return PARADO[r.status]||''};
 const desde=r=>({'Aguardando envio':r.data,'Aguardando aprovação':r.envioAprov||r.data,'Aprovado':r.aprovadoEm||r.envioAprov,'Enviado ao Financeiro':r.envioFin||r.aprovadoEm})[r.status];
 const cntParado=p=>FLUX_KEYS.reduce((n,k)=>n+S[k].filter(r=>parado(r)===p&&(!unit||r.unidade===unit)).length,0);
@@ -830,7 +848,9 @@ function openForm(sc,rec,pre){
   frmEl.addEventListener('change',e=>{if(e.target.name==='cotesc')frmEl.querySelectorAll('.cot').forEach(c=>c.classList.toggle('esc',!!c.querySelector('input[name=cotesc]:checked')))});
   mostraCot();
   if(sc.key==='compras'){const sec=[...document.querySelectorAll('#frm .sec')].find(x=>/Acompanhamento/.test(x.textContent)),st=$('[data-fw="status"]'),an=$('[data-fw="andamento"]');
-    if(an&&!rec.andamento)an.hidden=true;if(novo){if(sec)sec.hidden=true;if(st)st.hidden=true}}
+    if(an&&!rec.andamento)an.hidden=true;if(an&&rec.andamento){const ta=an.querySelector('textarea,input');if(ta)ta.readOnly=true}
+    if(novo){if(sec)sec.hidden=true;if(st)st.hidden=true}
+    else if(st){const [tx,tom]=sitCompra(rec);st.hidden=true;st.insertAdjacentHTML('beforebegin',`<div class="w" style="grid-column:1/-1"><label>Situação do pedido</label><div style="margin-top:4px"><span class="chip ${tom}">${esc(tx)}</span></div><div class="muted small" style="margin-top:6px">Muda sozinha conforme o pedido anda (Financeiro, aprovação da diretoria, compra e recebimento). Não é editável.</div></div>`)}}
   if(trav){$('#frm').querySelectorAll('input,select,textarea,button').forEach(e=>{e.disabled=true});const sv=$('#sv');if(sv)sv.hidden=true;const rmb=$('#rm');if(rmb)rmb.hidden=true}
   const pe=$('#pedEd');if(pe)pe.onclick=async()=>{const m=await dialogo({titulo:'Pedir edição ao Financeiro',msg:'Explique o motivo da edição. O Financeiro vai ler.',campo:'Motivo da edição',min:3,ok:'Pedir edição'});if(m===null)return;if(m.trim().length<3){toast('Escreva o motivo.');return}pe.disabled=true;const r0=await sb.rpc('op_pedir_edicao',{p_registro:rec.id,p_motivo:UP(m.trim())});if(r0.error){pe.disabled=false;toast(msgErro(r0.error)+(/function|schema cache|does not exist/i.test(r0.error.message||'')?' (falta rodar o SQL operacional_edicao_pedido.sql)':''));return}await carregarFin();close();render();toast('Pedido de edição enviado ao Financeiro.')};
   const fop=$('#f_opcoes');if(fop){
@@ -1034,7 +1054,7 @@ function pcCard(k,r,modo){
     grid=`<div class="pc-grid"><div class="pc-box"><span class="pl">Prazo</span>${dueTxt(r,sc)}</div><div class="pc-box"><span class="pl">Situação</span>${paradoCell(r)}</div></div>`;
   }
   return `<div class="pc ${urgCls(r.urgencia)}" data-edit="${k}" data-id="${esc(r.id)}">
-    <div class="pc-top"><div class="pc-main"><div class="pc-tags"><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span>${chip(r.status)}</div><div class="pc-title">${esc(tit)}</div><div class="pc-meta">${meta}</div></div>
+    <div class="pc-top"><div class="pc-main"><div class="pc-tags"><span class="chip in">${k==='compras'?'Compra':'Manutenção'}</span>${chipSit(k,r)}</div><div class="pc-title">${esc(tit)}</div><div class="pc-meta">${meta}</div></div>
     <div class="pc-side">${chip(r.urgencia||'Média')}${valor?`<div class="pc-val">${valor}</div>`:''}${modo==='fila'?dias:''}</div></div>${grid}${foot}</div>`;
 }
 function viewFila(){
@@ -1562,7 +1582,7 @@ function viewLista(k){
     extra=por.length?`<div class="card"><h3 style="margin:0 0 8px">Retornos por unidade</h3><div class="tw"><table><thead><tr><th>Unidade</th><th class="n">Total</th><th class="n">Em aberto</th></tr></thead><tbody>${por.sort((a,b)=>b[1]-a[1]).map(x=>`<tr><td>${esc(x[0])}</td><td class="n">${x[1]}</td><td class="n">${x[2]}</td></tr>`).join('')}</tbody></table></div></div>`:''}
   const tot=temVal?`<div class="muted small" style="margin-top:8px">Total listado: <b>${fmt(l.reduce((s,r)=>s+(+(k==='compras'?r.valor:r.custo)||0),0))}</b></div>`:'';
   return `${extra}<div class="card"><div class="bar"><input type="search" id="q" placeholder="Buscar" value="${esc(F.q)}"><select id="fst"><option value="">Todos os status</option><option value="_ab" ${F.st==='_ab'?'selected':''}>Somente em aberto</option>${st.map(s=>`<option ${F.st===s?'selected':''}>${esc(s)}</option>`).join('')}</select><button class="btn pri" data-new="${k}">+ ${esc(sc.novo)}</button></div>
-  ${l.length?(fl?`<div class="pcs">${l.map(r=>pcCard(k,r,'lista')).join('')}</div>`:`<div class="tw"><table><thead><tr><th>${k==='tarefas'?'Tarefa':'Item'}</th><th>Unidade</th><th>Status</th><th>Prazo</th></tr></thead><tbody>${l.map(r=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><b>${esc(titulo(r))}</b><div class="muted small">${esc(sub(r))}</div></td><td>${esc(unitName(r.unidade))}</td><td>${chip(r.status)}</td><td>${dueTxt(r,sc)}</td></tr>`).join('')}</tbody></table></div>`)+tot:emptyBox(({compras:'fa-cart-shopping',manutencoes:'fa-screwdriver-wrench',retornos:'fa-rotate-left',tarefas:'fa-clipboard-list'})[k]||'fa-inbox','Nada por aqui ainda.',k,sc.novo)}</div>`;
+  ${l.length?(fl?`<div class="pcs">${l.map(r=>pcCard(k,r,'lista')).join('')}</div>`:`<div class="tw"><table><thead><tr><th>${k==='tarefas'?'Tarefa':'Item'}</th><th>Unidade</th><th>Status</th><th>Prazo</th></tr></thead><tbody>${l.map(r=>`<tr class="click" data-edit="${k}" data-id="${esc(r.id)}"><td><b>${esc(titulo(r))}</b><div class="muted small">${esc(sub(r))}</div></td><td>${esc(unitName(r.unidade))}</td><td>${chipSit(k,r)}</td><td>${dueTxt(r,sc)}</td></tr>`).join('')}</tbody></table></div>`)+tot:emptyBox(({compras:'fa-cart-shopping',manutencoes:'fa-screwdriver-wrench',retornos:'fa-rotate-left',tarefas:'fa-clipboard-list'})[k]||'fa-inbox','Nada por aqui ainda.',k,sc.novo)}</div>`;
 }
 function render(){
   const sel=$('#fUnit');const cur=unit;
